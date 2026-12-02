@@ -1,0 +1,1273 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Gamepad2,
+  Map as MapIcon,
+  Pause,
+  Play,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  Wind,
+} from 'lucide-react';
+import { audioEngine } from './game/audioEngine';
+import {
+  CameraPreset,
+  GameMode,
+  GamePhase,
+  HudTelemetry,
+  OrigamiCanvas,
+  PaperThemeId,
+  TouchControlInput,
+} from './game/OrigamiCanvas';
+import { TouchControlsOverlay } from './game/TouchControlsOverlay';
+import {
+  ISLAND_SPECS,
+  PLAYABLE_MAX_ALTITUDE,
+  PLAYABLE_MIN_ALTITUDE,
+  RING_SPECS,
+  THERMAL_SPECS,
+} from './game/worldData';
+
+const HIGH_SCORE_STORAGE_KEY = 'origami_drift_high_score_v1';
+
+const INITIAL_TELEMETRY: HudTelemetry = {
+  score: 0,
+  combo: 1,
+  comboTimer: 0,
+  ringsCollected: 0,
+  totalRings: RING_SPECS.length,
+  timeRemaining: 95,
+  airspeed: 26,
+  altitude: 34,
+  verticalSpeed: 0,
+  pitchDeg: -2,
+  rollDeg: 0,
+  boostCooldown: 0,
+  boostActive: false,
+  inThermal: false,
+  lastEventText: '',
+  nextRingAngle: 0,
+  nextRingDistance: 35,
+  headingDeg: 0,
+  planeX: 0,
+  planeZ: 95,
+  planeYaw: 0,
+  mapIslands: ISLAND_SPECS.map((isl) => ({
+    x: isl.position[0],
+    z: isl.position[2],
+    r: isl.radius,
+  })),
+  mapRings: RING_SPECS.map((r, i) => ({
+    x: r.position[0],
+    z: r.position[2],
+    type: r.type,
+    isTarget: i === 0,
+  })),
+  mapThermals: THERMAL_SPECS.map((t) => ({
+    x: t.position[0],
+    z: t.position[2],
+    r: t.radius,
+  })),
+};
+
+const CAMERA_ORDER: CameraPreset[] = ['chase', 'firstPerson', 'close', 'vista'];
+const CAMERA_LABELS: Record<CameraPreset, string> = {
+  chase: 'Chase',
+  firstPerson: '1st Person',
+  close: 'Close',
+  vista: 'Vista',
+};
+
+const CARDINAL_LABELS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+
+function getCardinalLabel(deg: number): string {
+  const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
+  return CARDINAL_LABELS[idx];
+}
+
+export default function App() {
+  const [phase, setPhase] = useState<GamePhase>('title');
+  const [endReason, setEndReason] = useState<'victory' | 'timeup'>('victory');
+  const [mode, setMode] = useState<GameMode>('trial');
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('chase');
+  const [paperTheme, setPaperTheme] = useState<PaperThemeId>('cream');
+  const [invertPitch, setInvertPitch] = useState<boolean>(false);
+  const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
+  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [showTouchControls, setShowTouchControls] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+    }
+    return false;
+  });
+  const [runId, setRunId] = useState<number>(0);
+  const [telemetry, setTelemetry] = useState<HudTelemetry>(INITIAL_TELEMETRY);
+  const [highScore, setHighScore] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(HIGH_SCORE_STORAGE_KEY);
+      return saved ? parseInt(saved, 10) || 0 : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
+
+  const touchInputRef = useRef<TouchControlInput>({
+    pitch: 0,
+    roll: 0,
+    boostRequested: false,
+  });
+
+  const saveHighScoreIfNeeded = useCallback(
+    (finalScore: number) => {
+      if (finalScore > highScore) {
+        setHighScore(finalScore);
+        setIsNewHighScore(true);
+        try {
+          localStorage.setItem(HIGH_SCORE_STORAGE_KEY, String(finalScore));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    },
+    [highScore]
+  );
+
+  const handleHudUpdate = useCallback(
+    (next: HudTelemetry) => {
+      setTelemetry(next);
+      if (next.score > highScore) {
+        saveHighScoreIfNeeded(next.score);
+      }
+    },
+    [highScore, saveHighScoreIfNeeded]
+  );
+
+  const handlePhaseChange = useCallback(
+    (nextPhase: GamePhase, reason?: 'victory' | 'timeup') => {
+      if (reason) {
+        setEndReason(reason);
+      }
+      setPhase(nextPhase);
+    },
+    []
+  );
+
+  const handleStartFlight = useCallback(() => {
+    audioEngine.init();
+    setIsNewHighScore(false);
+    setTelemetry(INITIAL_TELEMETRY);
+    setRunId((prev) => prev + 1);
+    setPhase('playing');
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      audioEngine.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleDock = useCallback(() => {
+    setDockCollapsed((prev) => !prev);
+  }, []);
+
+  const handleCycleCamera = useCallback(() => {
+    setCameraPreset((prev) => {
+      const idx = CAMERA_ORDER.indexOf(prev);
+      return CAMERA_ORDER[(idx + 1) % CAMERA_ORDER.length];
+    });
+  }, []);
+
+  const handleTriggerBoost = useCallback(() => {
+    touchInputRef.current.boostRequested = true;
+  }, []);
+
+  // Keyboard shortcuts: Enter/Space on Title Screen, M to toggle Mini-Map during flight
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (phase === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
+        e.preventDefault();
+        handleStartFlight();
+      } else if (phase === 'playing' && e.code === 'KeyM' && !e.repeat) {
+        setShowMinimap((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [phase, handleStartFlight]);
+
+  const formatTimer = (sec: number) => {
+    const clamped = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  };
+
+  // Normalized airspeed percentage (15..54 knots)
+  const airspeedPct = Math.max(
+    6,
+    Math.min(100, Math.round(((telemetry.airspeed - 15) / 39) * 100))
+  );
+
+  // Normalized altitude percentage (4.5m .. 140m)
+  const altitudePct = Math.max(
+    4,
+    Math.min(
+      100,
+      Math.round(
+        ((telemetry.altitude - PLAYABLE_MIN_ALTITUDE) /
+          (PLAYABLE_MAX_ALTITUDE - PLAYABLE_MIN_ALTITUDE)) *
+          100
+      )
+    )
+  );
+
+  const ringsRemaining = Math.max(0, telemetry.totalRings - telemetry.ringsCollected);
+  const cardinalDir = getCardinalLabel(telemetry.headingDeg);
+  const paddedHeading = String(telemetry.headingDeg).padStart(3, '0');
+  const boostReady = telemetry.boostCooldown <= 0.01;
+
+  // Relative bearing in degrees (-75..+75 clamped) for the Next-Ring marker on the compass tape
+  const nextRingRelDeg = Math.max(
+    -75,
+    Math.min(75, Math.round((-telemetry.nextRingAngle * 180) / Math.PI))
+  );
+
+  // Scale factor for the 215m-radius radar mini-map into SVG [-84..+84] coordinates
+  const radarScale = 84 / 215;
+
+  return (
+    <div className="relative w-screen h-screen overflow-hidden select-none">
+      {/* Isolated 60fps 3D WebGL Canvas */}
+      <OrigamiCanvas
+        phase={phase}
+        mode={mode}
+        cameraPreset={cameraPreset}
+        paperTheme={paperTheme}
+        invertPitch={invertPitch}
+        runId={runId}
+        touchInputRef={touchInputRef}
+        onHudUpdate={handleHudUpdate}
+        onPhaseChange={handlePhaseChange}
+        onToggleDock={handleToggleDock}
+        onCycleCamera={handleCycleCamera}
+      />
+
+      {/* Responsive On-Screen Translucent Flight Stick & Boost Pod */}
+      <TouchControlsOverlay
+        touchInputRef={touchInputRef}
+        boostCooldown={telemetry.boostCooldown}
+        invertPitch={invertPitch}
+        visible={phase === 'playing' && showTouchControls}
+      />
+
+      {/* =====================================================================
+          1. TITLE SCREEN (Translucent Paper-Craft Overlay over Live 3D Sky)
+         ===================================================================== */}
+      {phase === 'title' && (
+        <div className="relative z-10 w-full h-full flex flex-col justify-between p-6 sm:p-10 pointer-events-none">
+          {/* Top Minimal Header Row */}
+          <div className="flex items-center justify-between">
+            <div className="paper-surface rounded-xl px-4 py-2.5 flex items-center gap-3 pointer-events-auto">
+              <span className="text-xs font-medium text-[#5c493a]">
+                Infinite Procedural Archipelago
+              </span>
+              <span aria-hidden="true" className="text-[#bba58e]">
+                ·
+              </span>
+              <span className="text-xs font-mono-num font-semibold text-[#2c221e]">
+                Best Flight {highScore.toLocaleString()} pts
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              className="paper-surface pointer-events-auto rounded-xl px-3.5 py-2.5 flex items-center gap-2 text-xs font-semibold text-[#2c221e] hover:bg-white/80 transition-colors cursor-pointer"
+              aria-label={isMuted ? 'Unmute Audio' : 'Mute Audio'}
+            >
+              {isMuted ? (
+                <VolumeX className="w-4 h-4 text-[#FF6B4A]" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-[#5c493a]" />
+              )}
+              <span>{isMuted ? 'Sound Off' : 'Sound On'}</span>
+            </button>
+          </div>
+
+          {/* Center-Left Translucent Paper Cardstock Title Panel */}
+          <div className="my-auto max-w-lg">
+            <div className="paper-surface-strong paper-card-crease rounded-2xl p-7 sm:p-8 pointer-events-auto">
+              {/* Bespoke Inline Origami Dart SVG Lockup */}
+              <div className="flex items-center gap-3.5 mb-4">
+                <svg
+                  width="44"
+                  height="44"
+                  viewBox="0 0 48 48"
+                  fill="none"
+                  xmlns="http://www.w3.org/2000/svg"
+                  className="shrink-0"
+                  aria-hidden="true"
+                >
+                  <polygon
+                    points="44,10 6,24 22,29"
+                    fill="#FAF6F0"
+                    stroke="#2C221E"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
+                  />
+                  <polygon
+                    points="44,10 22,29 26,40"
+                    fill="#DFD3C3"
+                    stroke="#2C221E"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
+                  />
+                  <polygon
+                    points="44,10 26,33 34,39"
+                    fill="#FF6B4A"
+                    stroke="#2C221E"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <div className="text-xs font-medium text-[#6e5a49]">
+                  <span>Endless Sky Generation</span>
+                  <span aria-hidden="true" className="mx-1.5">
+                    ·
+                  </span>
+                  <span>Altimeter, Compass &amp; Radar</span>
+                </div>
+              </div>
+
+              <h1
+                className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-[#2c221e] mb-3"
+                style={{ textWrap: 'balance' }}
+              >
+                Origami Drift
+              </h1>
+
+              <p className="text-sm sm:text-base text-[#4e3e32] leading-relaxed mb-6">
+                Pilot a folded cardstock glider across an endless golden-hour sky.
+                Islands, rings, and thermal updrafts stream seamlessly ahead in any
+                compass direction you fly.
+              </p>
+
+              {/* Flight Mode Selector */}
+              <div className="mb-6">
+                <div className="text-xs font-semibold text-[#5c493a] mb-2">
+                  Select Flight Mode
+                </div>
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl paper-control-well">
+                  <button
+                    type="button"
+                    onClick={() => setMode('trial')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      mode === 'trial'
+                        ? 'paper-control-btn text-[#2c221e]'
+                        : 'text-[#6e5a49] hover:text-[#2c221e]'
+                    }`}
+                  >
+                    Ring Trial · 15 Rings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('zen')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      mode === 'zen'
+                        ? 'paper-control-btn text-[#2c221e]'
+                        : 'text-[#6e5a49] hover:text-[#2c221e]'
+                    }`}
+                  >
+                    Zen Free Flight · Infinite
+                  </button>
+                </div>
+              </div>
+
+              {/* Controls Grid */}
+              <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 py-3.5 px-4 rounded-xl paper-control-well mb-6 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#5c493a]">Pitch Dive / Climb</span>
+                  <span className="font-mono-num font-semibold text-[#2c221e]">
+                    W / S or ↑ / ↓
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#5c493a]">Bank &amp; Turn</span>
+                  <span className="font-mono-num font-semibold text-[#2c221e]">
+                    A / D or ← / →
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#5c493a]">Flutter Boost</span>
+                  <span className="font-mono-num font-semibold text-[#2c221e]">Space</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#5c493a]">Cam / Map / Pause</span>
+                  <span className="font-mono-num font-semibold text-[#2c221e]">
+                    C / M / Esc
+                  </span>
+                </div>
+              </div>
+
+              {/* Primary CTA & Pitch Invert Preference */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleStartFlight}
+                  className="flex-1 py-3.5 px-6 rounded-xl bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] hover:from-[#FF6B4A] hover:to-[#DC4E2E] active:scale-[0.99] text-white font-semibold text-sm tracking-tight shadow-md flex items-center justify-center gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Start Flight</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setInvertPitch((prev) => !prev)}
+                  className="py-3.5 px-4 rounded-xl paper-control-btn text-[#2c221e] font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {invertPitch ? 'W: Climb / S: Dive' : 'W: Dive / S: Climb'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom Flat Control Hint Line */}
+          <div className="text-xs font-medium text-[#4e3e32] paper-surface self-start rounded-lg px-3.5 py-1.5">
+            Press Enter or Space to launch · W/S Pitch · A/D Bank · Space Boost · C 1st-Person Cam · M Map · Esc Pause
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          2. ACTIVE FLIGHT HUD (Translucent Telemetry, Altimeter, Compass & Controls)
+         ===================================================================== */}
+      {phase === 'playing' && (
+        <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-3.5 sm:p-5">
+          {/* Top Perimeter Status Row */}
+          <div className="flex items-start justify-between gap-3">
+            {/* Top-Left: Translucent Score, Combo, Rings, Altitude & Timer Cluster */}
+            <div className="paper-surface rounded-2xl px-4 py-2.5 flex items-center gap-3.5 sm:gap-4 pointer-events-auto">
+              {/* Score */}
+              <div>
+                <div className="text-[10px] font-semibold text-[#6e5a49]">Score</div>
+                <div className="text-xl sm:text-2xl font-bold font-mono-num text-[#2c221e] leading-tight">
+                  {telemetry.score.toLocaleString()}
+                </div>
+              </div>
+
+              <div className="h-7 w-px bg-[#cbb69e]/60" />
+
+              {/* Combo Multiplier */}
+              <div className="min-w-[70px]">
+                <div className="flex items-center justify-between text-[10px] font-semibold text-[#6e5a49] mb-1">
+                  <span>Combo</span>
+                  <span
+                    className={`font-mono-num font-bold ${
+                      telemetry.combo > 1 ? 'text-[#FF6B4A]' : 'text-[#2c221e]'
+                    }`}
+                  >
+                    {telemetry.combo}x
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-[#dcc8b0]/65 overflow-hidden">
+                  <div
+                    className="h-full bg-[#FF6B4A] transition-all duration-100"
+                    style={{
+                      width: `${
+                        telemetry.combo > 1 ? Math.round(telemetry.comboTimer * 100) : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="h-7 w-px bg-[#cbb69e]/60" />
+
+              {/* Rings */}
+              <div>
+                <div className="text-[10px] font-semibold text-[#6e5a49]">
+                  {mode === 'trial' ? 'Rings Left' : 'Rings'}
+                </div>
+                <div className="text-base sm:text-lg font-bold font-mono-num text-[#2c221e] leading-tight">
+                  {mode === 'trial'
+                    ? `${ringsRemaining}/${telemetry.totalRings}`
+                    : telemetry.ringsCollected}
+                </div>
+              </div>
+
+              <div className="h-7 w-px bg-[#cbb69e]/60" />
+
+              {/* Dedicated Live Altitude & Vertical Climb/Sink Readout */}
+              <div>
+                <div className="flex items-center gap-1 text-[10px] font-semibold text-[#6e5a49]">
+                  <span>Altitude</span>
+                  {telemetry.verticalSpeed > 0.6 ? (
+                    <ArrowUp className="w-3 h-3 text-[#3D7A5A]" />
+                  ) : telemetry.verticalSpeed < -0.6 ? (
+                    <ArrowDown className="w-3 h-3 text-[#FF6B4A]" />
+                  ) : null}
+                </div>
+                <div className="flex items-baseline gap-1">
+                  <span className="text-base sm:text-lg font-bold font-mono-num text-[#2c221e] leading-tight">
+                    {telemetry.altitude}m
+                  </span>
+                  <span className="hidden xl:inline text-[10px] font-mono-num text-[#6e5a49]">
+                    {telemetry.verticalSpeed >= 0 ? '+' : ''}
+                    {telemetry.verticalSpeed.toFixed(1)}m/s
+                  </span>
+                </div>
+              </div>
+
+              {/* Timer (in Ring Trial mode) */}
+              {mode === 'trial' && (
+                <>
+                  <div className="h-7 w-px bg-[#cbb69e]/60 hidden sm:block" />
+                  <div className="hidden sm:block">
+                    <div className="text-[10px] font-semibold text-[#6e5a49]">Time</div>
+                    <div
+                      className={`text-base sm:text-lg font-bold font-mono-num leading-tight ${
+                        telemetry.timeRemaining <= 15
+                          ? 'text-[#FF6B4A]'
+                          : 'text-[#2c221e]'
+                      }`}
+                    >
+                      {formatTimer(telemetry.timeRemaining)}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Top-Center: Translucent Heading Compass Tape + Target Ring Bearing */}
+            <div className="hidden md:flex flex-col items-center gap-2">
+              <div className="paper-surface rounded-2xl px-4 py-2 flex flex-col items-center min-w-[270px]">
+                {/* Top Row: Cardinal Direction, Heading Degrees & Next Ring Distance */}
+                <div className="w-full flex items-center justify-between text-xs mb-1">
+                  <div className="flex items-center gap-1.5">
+                    <Compass className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                    <span className="font-bold text-[#2c221e]">{cardinalDir}</span>
+                    <span className="font-mono-num text-[#5c493a]">{paddedHeading}°</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[#5c493a]">
+                    <span>Next Ring</span>
+                    <span className="font-mono-num font-bold text-[#2c221e]">
+                      {telemetry.nextRingDistance}m
+                    </span>
+                  </div>
+                </div>
+
+                {/* Sliding Translucent Compass Tape Bar */}
+                <div className="relative w-full h-5 rounded-lg paper-control-well overflow-hidden flex items-center justify-center">
+                  {[
+                    { deg: 0, label: 'N', accent: true },
+                    { deg: 45, label: 'NE', accent: false },
+                    { deg: 90, label: 'E', accent: false },
+                    { deg: 135, label: 'SE', accent: false },
+                    { deg: 180, label: 'S', accent: false },
+                    { deg: 225, label: 'SW', accent: false },
+                    { deg: 270, label: 'W', accent: false },
+                    { deg: 315, label: 'NW', accent: false },
+                  ].map((mark) => {
+                    const delta = ((mark.deg - telemetry.headingDeg + 540) % 360) - 180;
+                    if (Math.abs(delta) > 85) return null;
+                    return (
+                      <span
+                        key={mark.label}
+                        style={{
+                          transform: `translateX(${delta * 1.38}px)`,
+                        }}
+                        className={`absolute text-[10px] font-mono-num font-bold ${
+                          mark.accent ? 'text-[#FF6B4A]' : 'text-[#5c493a]'
+                        }`}
+                      >
+                        {mark.label}
+                      </span>
+                    );
+                  })}
+
+                  {/* Next Target Ring Bearing Diamond on Compass Tape */}
+                  <div
+                    style={{
+                      transform: `translateX(${nextRingRelDeg * 1.38}px)`,
+                    }}
+                    className="absolute top-0.5 w-2.5 h-2.5 rotate-45 bg-[#FF6B4A] border border-[#FAF6F0] shadow-2xs transition-transform duration-75"
+                    title="Target Ring Bearing"
+                  />
+
+                  {/* Center Lubber Line */}
+                  <div className="absolute inset-y-0 w-0.5 bg-[#2c221e]/70" />
+                </div>
+              </div>
+
+              {telemetry.lastEventText && (
+                <div className="paper-surface rounded-xl px-3.5 py-1 text-xs font-semibold text-[#2c221e]">
+                  {telemetry.lastEventText}
+                </div>
+              )}
+            </div>
+
+            {/* Top-Right: Translucent Vertical Altimeter Ladder + Sky Radar Mini-Map */}
+            <div className="flex items-start gap-2 pointer-events-auto">
+              {/* Vertical Translucent Altimeter Tape */}
+              <div
+                className="paper-surface rounded-2xl px-2.5 py-2.5 flex flex-col items-center h-36 sm:h-40 justify-between"
+                title="Live Altitude & Ring Zone Indicator"
+              >
+                <span className="text-[9px] font-bold tracking-wider text-[#5c493a]">
+                  ALT
+                </span>
+
+                {/* Vertical Graduated Bar */}
+                <div className="relative w-3.5 flex-1 my-1 rounded-full paper-control-well overflow-hidden">
+                  {/* Optimal Ring Altitude Band (20m..52m) */}
+                  <div
+                    className="absolute inset-x-0 bg-[#F4B942]/30 border-y border-[#F4B942]/60"
+                    style={{
+                      bottom: '12%',
+                      height: '26%',
+                    }}
+                  />
+
+                  {/* Active Altitude Fill */}
+                  <div
+                    className={`absolute inset-x-0 bottom-0 transition-all duration-100 rounded-full ${
+                      telemetry.inThermal ? 'bg-[#4A8C66]/80' : 'bg-[#FF6B4A]/75'
+                    }`}
+                    style={{ height: `${altitudePct}%` }}
+                  />
+
+                  {/* Horizon Tick Marks */}
+                  {[25, 50, 75].map((tick) => (
+                    <div
+                      key={tick}
+                      className="absolute inset-x-0.5 h-px bg-[#6e5a49]/35"
+                      style={{ bottom: `${tick}%` }}
+                    />
+                  ))}
+                </div>
+
+                <span className="text-[11px] font-mono-num font-bold text-[#2c221e]">
+                  {telemetry.altitude}m
+                </span>
+              </div>
+
+              {/* Translucent Heading-Up Sky Radar Mini-Map */}
+              {showMinimap ? (
+                <div className="paper-surface rounded-2xl p-2.5 flex flex-col items-center">
+                  <div className="w-full flex items-center justify-between px-1 mb-1">
+                    <span className="text-[10px] font-semibold text-[#5c493a]">
+                      Sky Radar
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowMinimap(false)}
+                      className="text-[10px] font-mono-num font-semibold text-[#6e5a49] hover:text-[#2c221e] cursor-pointer"
+                      title="Hide Radar Map (M)"
+                    >
+                      Hide (M)
+                    </button>
+                  </div>
+
+                  {/* Circular Translucent Radar SVG */}
+                  <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-full paper-control-well overflow-hidden">
+                    <svg
+                      viewBox="-100 -100 200 200"
+                      className="w-full h-full"
+                      aria-label="Live Sky Radar Mini-Map"
+                    >
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r="42"
+                        fill="none"
+                        stroke="rgba(140, 114, 90, 0.35)"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                      />
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r="82"
+                        fill="none"
+                        stroke="rgba(140, 114, 90, 0.4)"
+                        strokeWidth="1"
+                      />
+                      <line
+                        x1="-90"
+                        y1="0"
+                        x2="90"
+                        y2="0"
+                        stroke="rgba(140, 114, 90, 0.25)"
+                        strokeWidth="0.75"
+                      />
+                      <line
+                        x1="0"
+                        y1="-90"
+                        x2="0"
+                        y2="90"
+                        stroke="rgba(140, 114, 90, 0.25)"
+                        strokeWidth="0.75"
+                      />
+
+                      <g transform={`rotate(${telemetry.headingDeg})`}>
+                        {/* Thermal Updraft Blips */}
+                        {telemetry.mapThermals.map((t, idx) => {
+                          const dx = (t.x - telemetry.planeX) * radarScale;
+                          const dz = (t.z - telemetry.planeZ) * radarScale;
+                          if (dx * dx + dz * dz > 86 * 86) return null;
+                          return (
+                            <circle
+                              key={`th-${idx}`}
+                              cx={dx}
+                              cy={dz}
+                              r={Math.max(4, t.r * radarScale)}
+                              fill="rgba(244, 185, 66, 0.25)"
+                              stroke="#E0A22E"
+                              strokeWidth="1.2"
+                              strokeDasharray="2 2"
+                            />
+                          );
+                        })}
+
+                        {/* Floating Origami Island Blips */}
+                        {telemetry.mapIslands.map((isl, idx) => {
+                          const dx = (isl.x - telemetry.planeX) * radarScale;
+                          const dz = (isl.z - telemetry.planeZ) * radarScale;
+                          if (dx * dx + dz * dz > 88 * 88) return null;
+                          return (
+                            <circle
+                              key={`isl-${idx}`}
+                              cx={dx}
+                              cy={dz}
+                              r={Math.max(4.5, isl.r * radarScale)}
+                              fill="#7BAE7F"
+                              fillOpacity="0.72"
+                              stroke="#4E7852"
+                              strokeWidth="1.4"
+                            />
+                          );
+                        })}
+
+                        {/* Target Ring Blips */}
+                        {telemetry.mapRings.map((ring, idx) => {
+                          const dx = (ring.x - telemetry.planeX) * radarScale;
+                          const dz = (ring.z - telemetry.planeZ) * radarScale;
+                          const distSq = dx * dx + dz * dz;
+                          let rx = dx;
+                          let rz = dz;
+                          if (distSq > 82 * 82) {
+                            if (!ring.isTarget) return null;
+                            const d = Math.sqrt(distSq);
+                            rx = (dx / d) * 80;
+                            rz = (dz / d) * 80;
+                          }
+                          const size = ring.isTarget ? 5.8 : 3.8;
+                          return (
+                            <g
+                              key={`ring-${idx}`}
+                              transform={`translate(${rx}, ${rz}) rotate(45)`}
+                            >
+                              <rect
+                                x={-size / 2}
+                                y={-size / 2}
+                                width={size}
+                                height={size}
+                                fill={ring.type === 'gold' ? '#F4B942' : '#FF6B4A'}
+                                stroke={ring.isTarget ? '#2C221E' : '#FAF6F0'}
+                                strokeWidth={ring.isTarget ? '1.6' : '1'}
+                              />
+                            </g>
+                          );
+                        })}
+
+                        {/* Rotating N / E / S / W Compass Perimeter Letters */}
+                        <text
+                          x="0"
+                          y="-88"
+                          textAnchor="middle"
+                          fill="#FF6B4A"
+                          fontSize="12"
+                          fontWeight="700"
+                        >
+                          N
+                        </text>
+                        <text
+                          x="90"
+                          y="4"
+                          textAnchor="middle"
+                          fill="#5c493a"
+                          fontSize="10"
+                          fontWeight="600"
+                        >
+                          E
+                        </text>
+                        <text
+                          x="0"
+                          y="96"
+                          textAnchor="middle"
+                          fill="#5c493a"
+                          fontSize="10"
+                          fontWeight="600"
+                        >
+                          S
+                        </text>
+                        <text
+                          x="-90"
+                          y="4"
+                          textAnchor="middle"
+                          fill="#5c493a"
+                          fontSize="10"
+                          fontWeight="600"
+                        >
+                          W
+                        </text>
+                      </g>
+
+                      {/* Player Origami Plane Dart at Center */}
+                      <polygon
+                        points="0,-9 7,7 0,3 -7,7"
+                        fill="#FAF6F0"
+                        stroke="#2C221E"
+                        strokeWidth="2"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </div>
+
+                  {/* Coordinate Footer */}
+                  <div className="w-full flex items-center justify-between px-1 mt-1 text-[10px] font-mono-num text-[#5c493a]">
+                    <span>
+                      X:{Math.round(telemetry.planeX)} Z:{Math.round(-telemetry.planeZ)}
+                    </span>
+                    <span>{cardinalDir}</span>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowMinimap(true)}
+                  className="paper-surface rounded-xl px-3 py-2 flex items-center gap-1.5 text-xs font-semibold text-[#2c221e] cursor-pointer"
+                >
+                  <MapIcon className="w-3.5 h-3.5 text-[#FF6B4A]" />
+                  <span>Radar (M)</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Subtle First-Person Origami Nose Sight Reticle & Pitch Horizon Ladder */}
+          {cameraPreset === 'firstPerson' && (
+            <div
+              className="fixed inset-0 pointer-events-none flex items-center justify-center"
+              aria-hidden="true"
+            >
+              <svg
+                width="96"
+                height="96"
+                viewBox="-48 -48 96 96"
+                fill="none"
+                className="opacity-75"
+              >
+                {/* Banking Artificial Horizon Ticks */}
+                <g transform={`rotate(${telemetry.rollDeg})`}>
+                  <line
+                    x1="-34"
+                    y1={telemetry.pitchDeg * 0.7}
+                    x2="-14"
+                    y2={telemetry.pitchDeg * 0.7}
+                    stroke="#FAF6F0"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1="14"
+                    y1={telemetry.pitchDeg * 0.7}
+                    x2="34"
+                    y2={telemetry.pitchDeg * 0.7}
+                    stroke="#FAF6F0"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                  />
+                </g>
+                {/* Fixed Nose Chevron */}
+                <path
+                  d="M-8 2L0 -5L8 2"
+                  stroke="#FAF6F0"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <circle cx="0" cy="0" r="2" fill="#FF6B4A" />
+              </svg>
+            </div>
+          )}
+
+          {/* Unified Bottom-Center Translucent Flight Control Console */}
+          <div className="mx-auto w-full max-w-[980px] flex flex-col items-center pointer-events-auto">
+            {/* Collapse / Expand Tab */}
+            <button
+              type="button"
+              onClick={handleToggleDock}
+              className="paper-surface rounded-t-xl border-b-0 px-4 py-1 text-[11px] font-semibold text-[#4e3e32] hover:text-[#2c221e] flex items-center gap-1.5 cursor-pointer"
+            >
+              {dockCollapsed ? (
+                <>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  <span>Show Flight Controls (H)</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  <span>Hide Controls (H)</span>
+                </>
+              )}
+            </button>
+
+            {!dockCollapsed && (
+              <div className="w-full paper-surface rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3.5">
+                {/* 1. Dual Translucent Flight Gauges: Airspeed & Altitude */}
+                <div className="flex items-center gap-3.5 min-w-[250px] flex-1">
+                  {/* Airspeed Gauge */}
+                  <div className="flex-1 min-w-[115px]">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="font-semibold text-[#5c493a]">Airspeed</span>
+                      <span className="font-mono-num font-bold text-[#2c221e]">
+                        {telemetry.airspeed} kts
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full paper-control-well overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-100 rounded-full ${
+                          telemetry.boostActive
+                            ? 'bg-[#F4B942]'
+                            : telemetry.inThermal
+                            ? 'bg-[#4A8C66]'
+                            : 'bg-[#FF6B4A]'
+                        }`}
+                        style={{ width: `${airspeedPct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Altitude Bar Gauge */}
+                  <div className="flex-1 min-w-[115px]">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="font-semibold text-[#5c493a]">Altitude</span>
+                      <span className="font-mono-num font-bold text-[#2c221e]">
+                        {telemetry.altitude}m
+                        {telemetry.inThermal ? ' · ↑' : ''}
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full paper-control-well overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-100 rounded-full ${
+                          telemetry.inThermal ? 'bg-[#4A8C66]' : 'bg-[#2c221e]/80'
+                        }`}
+                        style={{ width: `${altitudePct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Interactive Clickable Flutter Boost Button */}
+                  <button
+                    type="button"
+                    onClick={handleTriggerBoost}
+                    disabled={!boostReady}
+                    title="Trigger Paper-Flutter Boost (Shortcut: Spacebar)"
+                    className={`px-3 py-1.5 rounded-xl flex items-center gap-2 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                      boostReady
+                        ? 'bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] text-white shadow-xs active:scale-95'
+                        : 'paper-control-well text-[#7b6553] opacity-75'
+                    }`}
+                  >
+                    <Wind className="w-3.5 h-3.5" />
+                    <span>{boostReady ? 'Boost (Space)' : 'Cooling...'}</span>
+                  </button>
+                </div>
+
+                {/* 2. Translucent Segmented Camera View Switcher */}
+                <div className="flex items-center gap-1 p-1 rounded-xl paper-control-well">
+                  <Camera className="w-3.5 h-3.5 text-[#6e5a49] ml-1.5 mr-0.5 hidden sm:block" />
+                  {CAMERA_ORDER.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setCameraPreset(preset)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        cameraPreset === preset
+                          ? 'paper-control-btn text-[#2c221e]'
+                          : 'text-[#5c493a] hover:text-[#2c221e]'
+                      }`}
+                      title="Switch Camera View (Shortcut: C)"
+                    >
+                      {CAMERA_LABELS[preset]}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 3. Origami Paper Swatches */}
+                <div
+                  className="flex items-center gap-1.5 px-2 py-1 rounded-xl paper-control-well"
+                  aria-label="Paper Color Finish"
+                >
+                  {(
+                    [
+                      { id: 'cream', hex: '#FAF6F0', label: 'Cream Paper' },
+                      { id: 'coral', hex: '#FFE4DC', label: 'Sakura Coral' },
+                      { id: 'gold', hex: '#FFF2CC', label: 'Sunlit Gold' },
+                    ] as Array<{ id: PaperThemeId; hex: string; label: string }>
+                  ).map((swatch) => (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      onClick={() => setPaperTheme(swatch.id)}
+                      title={swatch.label}
+                      className={`w-5 h-5 rounded-full border-2 transition-transform cursor-pointer ${
+                        paperTheme === swatch.id
+                          ? 'border-[#FF6B4A] scale-110'
+                          : 'border-[#bba58e] hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: swatch.hex }}
+                      aria-label={swatch.label}
+                    />
+                  ))}
+                </div>
+
+                {/* 4. Tactile Utility Control Buttons (Pitch Axis, On-Screen Stick, Audio, Pause) */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setInvertPitch((prev) => !prev)}
+                    className="px-2.5 py-1.5 rounded-xl paper-control-btn text-xs font-semibold text-[#2c221e] transition-colors cursor-pointer whitespace-nowrap"
+                    title="Toggle Pitch Direction (W/S)"
+                  >
+                    {invertPitch ? 'W: Climb' : 'W: Dive'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowTouchControls((prev) => !prev)}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                      showTouchControls
+                        ? 'bg-[#FF6B4A] text-white shadow-xs'
+                        : 'paper-control-btn text-[#2c221e]'
+                    }`}
+                    title="Toggle On-Screen Flight Stick & Trim Controls"
+                    aria-label="Toggle On-Screen Flight Stick"
+                  >
+                    <Gamepad2 className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">Stick</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    className="p-1.5 rounded-xl paper-control-btn text-[#2c221e] transition-colors cursor-pointer"
+                    title={isMuted ? 'Unmute Audio' : 'Mute Audio'}
+                    aria-label={isMuted ? 'Unmute Audio' : 'Mute Audio'}
+                  >
+                    {isMuted ? (
+                      <VolumeX className="w-4 h-4 text-[#FF6B4A]" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPhase('paused')}
+                    className="px-3 py-1.5 rounded-xl bg-[#2c221e]/90 hover:bg-[#2c221e] text-[#FAF6F0] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Pause className="w-3.5 h-3.5" />
+                    <span>Pause</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          3. PAUSE MODAL (ESC)
+         ===================================================================== */}
+      {phase === 'paused' && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center p-6 bg-[#2c221e]/35">
+          <div className="paper-surface-strong paper-card-crease rounded-2xl p-7 max-w-md w-full">
+            <div className="text-xs font-medium text-[#6e5a49] mb-1">
+              Flight Paused · {mode === 'trial' ? 'Ring Trial' : 'Zen Free Flight'}
+            </div>
+            <h2 className="font-display text-3xl font-bold text-[#2c221e] mb-4">
+              Resting on the Breeze
+            </h2>
+
+            <div className="grid grid-cols-3 gap-3 py-3.5 px-4 rounded-xl paper-control-well mb-6">
+              <div>
+                <div className="text-[11px] text-[#6e5a49]">Score</div>
+                <div className="text-lg font-bold font-mono-num text-[#2c221e]">
+                  {telemetry.score.toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#6e5a49]">Altitude</div>
+                <div className="text-lg font-bold font-mono-num text-[#2c221e]">
+                  {telemetry.altitude}m
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#6e5a49]">Best Score</div>
+                <div className="text-lg font-bold font-mono-num text-[#2c221e]">
+                  {highScore.toLocaleString()}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 mb-6">
+              <button
+                type="button"
+                onClick={() => setInvertPitch((prev) => !prev)}
+                className="w-full py-2.5 px-4 rounded-xl paper-control-btn text-xs font-semibold text-[#2c221e] flex items-center justify-between cursor-pointer"
+              >
+                <span>Pitch Control Axis</span>
+                <span className="font-mono-num">
+                  {invertPitch ? 'W: Climb / S: Dive' : 'W: Dive / S: Climb'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowTouchControls((prev) => !prev)}
+                className="w-full py-2.5 px-4 rounded-xl paper-control-btn text-xs font-semibold text-[#2c221e] flex items-center justify-between cursor-pointer"
+              >
+                <span>On-Screen Flight Stick &amp; Boost Pod</span>
+                <span className="font-mono-num">
+                  {showTouchControls ? 'Visible' : 'Hidden'}
+                </span>
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPhase('playing')}
+                className="flex-1 py-3 px-5 rounded-xl bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Resume Flight</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleStartFlight}
+                className="py-3 px-4 rounded-xl bg-[#2c221e] hover:bg-[#3f312b] text-[#FAF6F0] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Restart</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          4. END SCREEN (Final Score, LocalStorage High Score & Instant Restart)
+         ===================================================================== */}
+      {phase === 'ended' && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center p-6 bg-[#2c221e]/35">
+          <div className="paper-surface-strong paper-card-crease rounded-2xl p-7 sm:p-8 max-w-md w-full">
+            <div className="flex items-center justify-between text-xs font-medium text-[#6e5a49] mb-1">
+              <span>
+                {endReason === 'victory'
+                  ? 'All 15 Origami Rings Cleared'
+                  : 'Golden-Hour Flight Complete'}
+              </span>
+              {isNewHighScore && (
+                <span className="font-semibold text-[#FF6B4A]">New High Score</span>
+              )}
+            </div>
+
+            <h2 className="font-display text-3xl sm:text-4xl font-bold text-[#2c221e] mb-2">
+              {endReason === 'victory' ? 'Master Paper Pilot' : 'Sunlit Touchdown'}
+            </h2>
+
+            <p className="text-sm text-[#4e3e32] mb-6">
+              {endReason === 'victory'
+                ? 'You threaded 15 coral and gold rings across the infinite origami sky with time to spare.'
+                : 'The evening breeze settled across the origami archipelago. Ready for another launch?'}
+            </p>
+
+            {/* Score Summary Box */}
+            <div className="grid grid-cols-2 gap-4 p-4 rounded-xl paper-control-well mb-6">
+              <div>
+                <div className="text-xs font-medium text-[#6e5a49] mb-0.5">
+                  Final Score
+                </div>
+                <div className="text-3xl font-bold font-mono-num text-[#2c221e]">
+                  {telemetry.score.toLocaleString()}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-xs font-medium text-[#6e5a49] mb-0.5">
+                  High Score
+                </div>
+                <div className="text-3xl font-bold font-mono-num text-[#FF6B4A]">
+                  {Math.max(highScore, telemetry.score).toLocaleString()}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-[#cbb69e]/50">
+                <div className="text-xs text-[#6e5a49]">Rings Collected</div>
+                <div className="text-base font-bold font-mono-num text-[#2c221e]">
+                  {telemetry.ringsCollected}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-[#cbb69e]/50">
+                <div className="text-xs text-[#6e5a49]">Final Altitude</div>
+                <div className="text-base font-bold font-mono-num text-[#2c221e]">
+                  {telemetry.altitude}m
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <button
+                type="button"
+                onClick={handleStartFlight}
+                className="flex-1 py-3.5 px-6 rounded-xl bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-md transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Fly Again</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPhase('title')}
+                className="py-3.5 px-5 rounded-xl paper-control-btn text-[#2c221e] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Wind className="w-4 h-4" />
+                <span>Title Screen</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

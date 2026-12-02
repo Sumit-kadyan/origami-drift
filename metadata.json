@@ -1,0 +1,6 @@
+{
+  "name": "Origami Drift",
+  "description": "A tactile 3D paper-craft flight game where you pilot a folded origami glider through floating cardstock islands, golden target rings, and thermal updrafts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
