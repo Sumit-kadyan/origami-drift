@@ -55,7 +55,8 @@ export interface HudTelemetry {
   ringsCollected: number;
   totalRings: number;
   timeRemaining: number;
-  airspeed: number; // in knots (14..55)
+  airspeed: number; // in knots (12..64)
+  throttle: number; // 0..100 player speed setting %
   altitude: number;
   verticalSpeed: number; // m/s (+ climbing, - descending)
   pitchDeg: number;
@@ -78,6 +79,7 @@ export interface HudTelemetry {
 export interface TouchControlInput {
   pitch: number; // -1..1
   roll: number; // -1..1
+  throttleRate: number; // -1 (slow down), 0, +1 (speed up)
   boostRequested: boolean;
 }
 
@@ -88,6 +90,7 @@ interface OrigamiCanvasProps {
   paperTheme: PaperThemeId;
   invertPitch: boolean;
   runId: number;
+  throttleRef: React.MutableRefObject<number>;
   touchInputRef: React.MutableRefObject<TouchControlInput>;
   onHudUpdate: (telemetry: HudTelemetry) => void;
   onPhaseChange: (nextPhase: GamePhase, reason?: 'victory' | 'timeup') => void;
@@ -229,6 +232,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   paperTheme,
   invertPitch,
   runId,
+  throttleRef,
   touchInputRef,
   onHudUpdate,
   onPhaseChange,
@@ -730,6 +734,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       state.smoothRollInput = 0;
       state.yawVelocity = 0;
       state.airspeed = 26;
+      throttleRef.current = 0.45;
       state.verticalLift = 0;
       state.boostTimer = 0;
       state.boostCooldown = 0;
@@ -1059,6 +1064,35 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             dt
           );
 
+          // Speed / Throttle Control (E / Shift / + to accelerate, Q / Ctrl / - to slow down, plus touch/UI)
+          const accelHeld =
+            heldKeys.has('KeyE') ||
+            heldKeys.has('ShiftLeft') ||
+            heldKeys.has('ShiftRight') ||
+            heldKeys.has('Equal') ||
+            heldKeys.has('NumpadAdd');
+          const decelHeld =
+            heldKeys.has('KeyQ') ||
+            heldKeys.has('ControlLeft') ||
+            heldKeys.has('ControlRight') ||
+            heldKeys.has('Minus') ||
+            heldKeys.has('NumpadSubtract');
+
+          let throttleDelta = 0;
+          if (accelHeld) throttleDelta += 1;
+          if (decelHeld) throttleDelta -= 1;
+          if (touch.throttleRate !== 0) {
+            throttleDelta = THREE.MathUtils.clamp(throttleDelta + touch.throttleRate, -1, 1);
+          }
+
+          if (throttleDelta !== 0) {
+            throttleRef.current = THREE.MathUtils.clamp(
+              throttleRef.current + throttleDelta * 0.58 * dt,
+              0,
+              1
+            );
+          }
+
           // Spacebar or Touch Button Paper-Flutter Boost
           if (state.boostCooldown > 0) {
             state.boostCooldown = Math.max(0, state.boostCooldown - dt);
@@ -1067,7 +1101,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             state.boostCooldown = BOOST_COOLDOWN_SECONDS;
             state.boostTimer = Math.max(state.boostTimer, 1.45);
             state.flutterAnimTimer = 0.55;
-            state.airspeed = Math.min(54, state.airspeed + 11.5);
+            state.airspeed = Math.min(64, state.airspeed + 12.5);
             state.lastEventText = 'Paper-Flutter Boost!';
             state.eventTextTimer = 2.0;
             audioEngine.playFlutterBoost();
@@ -1089,18 +1123,20 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             state.pitch = THREE.MathUtils.damp(state.pitch, -0.025, 1.85, dt);
           }
 
-          const desiredYawRate = state.roll * 1.44 * (0.75 + (state.airspeed / 45) * 0.4);
+          const desiredYawRate = state.roll * 1.44 * (0.75 + (state.airspeed / 45) * 0.35);
           state.yawVelocity = THREE.MathUtils.damp(state.yawVelocity, desiredYawRate, 11.0, dt);
           state.yaw += state.yawVelocity * dt;
 
-          // 3. Energy-State Glider Airspeed Physics
+          // 3. Player-Controlled Throttle + Energy-State Glider Airspeed Physics
           const gravityAccel = -Math.sin(state.pitch) * 21.0;
-          const targetBaseSpeed = state.boostTimer > 0 ? 43 : 26.5;
-          const dragAccel = (targetBaseSpeed - state.airspeed) * 1.25;
+          const cruiseSpeed = THREE.MathUtils.lerp(13.0, 44.0, throttleRef.current);
+          const targetBaseSpeed =
+            state.boostTimer > 0 ? Math.max(46, cruiseSpeed + 14) : cruiseSpeed;
+          const dragAccel = (targetBaseSpeed - state.airspeed) * 1.55;
           state.airspeed = THREE.MathUtils.clamp(
             state.airspeed + (gravityAccel + dragAccel) * dt,
-            15.5,
-            54.0
+            11.5,
+            64.0
           );
 
           if (state.boostTimer > 0) {
@@ -1148,8 +1184,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           _quat.setFromEuler(_euler);
           _forward.set(0, 0, -1).applyQuaternion(_quat);
 
-          const liftRatio = THREE.MathUtils.clamp((state.airspeed - 14) / 22, 0.4, 1.3);
-          const naturalSink = -1.12 / liftRatio;
+          const liftRatio = THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35);
+          const naturalSink = -1.05 / liftRatio;
 
           state.pos.addScaledVector(_forward, state.airspeed * dt);
           state.pos.y += (state.verticalLift + naturalSink) * dt;
@@ -1243,7 +1279,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
               state.score += earned;
 
               state.boostTimer = Math.max(state.boostTimer, 1.75);
-              state.airspeed = Math.min(54, state.airspeed + 9.5);
+              state.airspeed = Math.min(64, state.airspeed + 10.5);
 
               spawnConfettiBurst(ringObj.group.position, 30);
               audioEngine.playRingChime(state.combo, ringObj.spec.type === 'gold');
@@ -1467,8 +1503,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         state.hudSyncAccumulator += dt;
         if (state.hudSyncAccumulator >= 0.065) {
           state.hudSyncAccumulator = 0;
-          const liftRatioHud = THREE.MathUtils.clamp((state.airspeed - 14) / 22, 0.4, 1.3);
-          const naturalSinkHud = -1.12 / liftRatioHud;
+          const liftRatioHud = THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35);
+          const naturalSinkHud = -1.05 / liftRatioHud;
           const vSpeed =
             Math.sin(state.pitch) * state.airspeed + state.verticalLift + naturalSinkHud;
 
@@ -1480,6 +1516,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             totalRings: ringObjects.length,
             timeRemaining: state.timeRemaining,
             airspeed: Math.round(state.airspeed),
+            throttle: Math.round(throttleRef.current * 100),
             altitude: Math.round(state.pos.y),
             verticalSpeed: Math.round(vSpeed * 10) / 10,
             pitchDeg: Math.round((state.pitch * 180) / Math.PI),
@@ -1541,7 +1578,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       audioEngine.updateWind(0, false, false);
       renderer.dispose();
     };
-  }, [touchInputRef]);
+  }, [touchInputRef, throttleRef]);
 
   return (
     <div

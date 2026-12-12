@@ -1,10 +1,11 @@
 import React, { useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Wind } from 'lucide-react';
+import { ArrowDown, ArrowUp, Minus, Plus, Wind } from 'lucide-react';
 import { TouchControlInput } from './OrigamiCanvas';
 
 interface TouchControlsOverlayProps {
   touchInputRef: React.MutableRefObject<TouchControlInput>;
   boostCooldown: number;
+  throttle: number;
   invertPitch: boolean;
   visible: boolean;
 }
@@ -12,6 +13,7 @@ interface TouchControlsOverlayProps {
 export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
   touchInputRef,
   boostCooldown,
+  throttle,
   invertPitch,
   visible,
 }) => {
@@ -77,6 +79,10 @@ export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
 
   const setPitchHold = (val: number) => {
     touchInputRef.current.pitch = val;
+  };
+
+  const setThrottleRate = (rate: number) => {
+    touchInputRef.current.throttleRate = rate;
   };
 
   const boostReady = boostCooldown <= 0.01;
@@ -180,8 +186,41 @@ export const TouchControlsOverlay: React.FC<TouchControlsOverlayProps> = ({
         </span>
       </div>
 
-      {/* Right Translucent Pitch Trim & Flutter Boost Pod */}
-      <div className="flex items-end gap-2.5">
+      {/* Right Translucent Speed, Pitch Trim & Flutter Boost Pod */}
+      <div className="flex items-end gap-2">
+        {/* Speed Throttle + / - Hold Buttons */}
+        <div className="pointer-events-auto paper-surface rounded-2xl p-1.5 flex flex-col items-center gap-1">
+          <button
+            type="button"
+            onPointerDown={() => setThrottleRate(1)}
+            onPointerUp={() => setThrottleRate(0)}
+            onPointerLeave={() => setThrottleRate(0)}
+            onPointerCancel={() => setThrottleRate(0)}
+            className="w-11 h-9 rounded-xl paper-control-btn flex flex-col items-center justify-center text-[#2c221e] active:scale-95 transition-transform touch-none cursor-pointer"
+            title="Increase Speed (Hold)"
+            aria-label="Increase Speed"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#FF6B4A]" />
+            <span className="text-[8px] font-bold leading-none">Fast</span>
+          </button>
+          <span className="text-[10px] font-mono-num font-bold text-[#2c221e] py-0.5">
+            {throttle}%
+          </span>
+          <button
+            type="button"
+            onPointerDown={() => setThrottleRate(-1)}
+            onPointerUp={() => setThrottleRate(0)}
+            onPointerLeave={() => setThrottleRate(0)}
+            onPointerCancel={() => setThrottleRate(0)}
+            className="w-11 h-9 rounded-xl paper-control-btn flex flex-col items-center justify-center text-[#2c221e] active:scale-95 transition-transform touch-none cursor-pointer"
+            title="Decrease Speed (Hold)"
+            aria-label="Decrease Speed"
+          >
+            <Minus className="w-3.5 h-3.5 text-[#5c493a]" />
+            <span className="text-[8px] font-bold leading-none">Slow</span>
+          </button>
+        </div>
+
         {/* Quick Pitch Dive / Climb Hold Buttons */}
         <div className="pointer-events-auto paper-surface rounded-2xl p-1.5 flex flex-col gap-1.5">
           <button

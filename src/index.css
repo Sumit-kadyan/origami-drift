@@ -102,3 +102,50 @@
     rgba(255, 255, 255, 0.22) 100%
   );
 }
+
+.paper-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.paper-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(188, 160, 132, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+}
+
+.paper-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ff785a 0%, #eb5a3a 100%);
+  border: 2px solid #faf6f0;
+  box-shadow: 0 2px 5px rgba(58, 36, 22, 0.28);
+  transition: transform 120ms ease;
+}
+
+.paper-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+.paper-range::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(188, 160, 132, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+}
+
+.paper-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ff785a 0%, #eb5a3a 100%);
+  border: 2px solid #faf6f0;
+  box-shadow: 0 2px 5px rgba(58, 36, 22, 0.28);
+}
