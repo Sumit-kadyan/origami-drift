@@ -6,6 +6,7 @@ import {
   createFloatingIsland,
   createOrigamiCloud,
   createOrigamiPlane,
+  createOrigamiRunway,
   createTargetRing,
   createThermalUpdraft,
   OrigamiPlaneRig,
@@ -22,6 +23,7 @@ import {
   PLAYABLE_MAX_ALTITUDE,
   PLAYABLE_MIN_ALTITUDE,
   RING_SPECS,
+  RUNWAY_SPEC,
   THERMAL_SPECS,
 } from './worldData';
 
@@ -29,6 +31,7 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'ended';
 export type GameMode = 'trial' | 'zen';
 export type CameraPreset = 'chase' | 'firstPerson' | 'close' | 'vista';
 export type PaperThemeId = 'cream' | 'coral' | 'gold';
+export type FlightSurfaceState = 'parked' | 'taxiing' | 'airborne' | 'landed';
 
 export interface MapIslandBlip {
   x: number;
@@ -89,6 +92,10 @@ export interface HudTelemetry {
   mapRings: MapRingBlip[];
   mapThermals: MapThermalBlip[];
   partner: PartnerHudData | null;
+  flightState: FlightSurfaceState;
+  runwayDistance: number;
+  runwayBearingAngle: number;
+  landingsCount: number;
 }
 
 export interface TouchControlInput {
@@ -106,6 +113,8 @@ interface OrigamiCanvasProps {
   invertPitch: boolean;
   runId: number;
   regroupSignal: number;
+  takeoffSignal: number;
+  returnRunwaySignal: number;
   p2pRole: P2PRole;
   throttleRef: React.MutableRefObject<number>;
   touchInputRef: React.MutableRefObject<TouchControlInput>;
@@ -143,6 +152,20 @@ const _partnerLeftTip = new THREE.Vector3();
 const _partnerRightTip = new THREE.Vector3();
 const _partnerProject = new THREE.Vector3();
 const _toPartner = new THREE.Vector3();
+const _toRunway = new THREE.Vector3();
+
+const RUNWAY_SURFACE_Y = RUNWAY_SPEC.deckY + 0.62;
+const RUNWAY_HALF_W = RUNWAY_SPEC.width * 0.5 + 0.85;
+const RUNWAY_MIN_Z = RUNWAY_SPEC.centerZ - RUNWAY_SPEC.length * 0.5 - 0.85;
+const RUNWAY_MAX_Z = RUNWAY_SPEC.centerZ + RUNWAY_SPEC.length * 0.5 + 0.85;
+
+function isOverRunwayDeck(x: number, z: number): boolean {
+  return (
+    Math.abs(x - RUNWAY_SPEC.centerX) <= RUNWAY_HALF_W &&
+    z >= RUNWAY_MIN_Z &&
+    z <= RUNWAY_MAX_Z
+  );
+}
 
 const TRAIL_POINTS = 30;
 const CONFETTI_POOL_SIZE = 84;
@@ -258,6 +281,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   invertPitch,
   runId,
   regroupSignal,
+  takeoffSignal,
+  returnRunwaySignal,
   p2pRole,
   throttleRef,
   touchInputRef,
@@ -285,6 +310,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   const planeRigRef = useRef<OrigamiPlaneRig | null>(null);
   const resetFlightFnRef = useRef<(() => void) | null>(null);
   const regroupFnRef = useRef<(() => void) | null>(null);
+  const takeoffFnRef = useRef<(() => void) | null>(null);
+  const returnRunwayFnRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -340,6 +367,18 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       regroupFnRef.current();
     }
   }, [regroupSignal]);
+
+  useEffect(() => {
+    if (takeoffSignal > 0 && takeoffFnRef.current) {
+      takeoffFnRef.current();
+    }
+  }, [takeoffSignal]);
+
+  useEffect(() => {
+    if (returnRunwaySignal > 0 && returnRunwayFnRef.current) {
+      returnRunwayFnRef.current();
+    }
+  }, [returnRunwaySignal]);
 
   useEffect(() => {
     const mount = canvasMountRef.current;
@@ -497,14 +536,18 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
     scene.add(partnerRightTrail.mesh);
 
     const partnerVisual = {
-      pos: new THREE.Vector3(INITIAL_PLANE_POS[0] + 10, INITIAL_PLANE_POS[1] + 1, INITIAL_PLANE_POS[2] + 2),
-      pitch: -0.02,
+      pos: new THREE.Vector3(RUNWAY_SPEC.guestBayX, RUNWAY_SURFACE_Y, RUNWAY_SPEC.startZ),
+      pitch: 0.03,
       yaw: 0,
       roll: 0,
       initialized: false,
       appliedTheme: '' as string,
       p2pSendAccumulator: 0,
     };
+
+    // Permanent Origami Floating Sky Runway Island (Start Point & Home Landing Strip)
+    const runwayObj = createOrigamiRunway(RUNWAY_SPEC, paperTextures);
+    scene.add(runwayObj.group);
 
     // Pooled Floating Origami Islands (14 pre-built composite groups)
     const islandInstances: PooledIslandInstance[] = [];
@@ -630,17 +673,24 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       renderer.compile(scene, camera);
     }
 
-    // 9. Flight Physics & Infinite World State
+    // 9. Flight Physics, Runway State Machine & Infinite World State
     const state = {
       pos: new THREE.Vector3(...INITIAL_PLANE_POS),
       yaw: 0,
-      pitch: -0.03,
+      pitch: 0.03,
       roll: 0,
       smoothPitchInput: 0,
       smoothRollInput: 0,
       yawVelocity: 0,
-      airspeed: 26,
+      airspeed: 0,
       verticalLift: 0,
+      flightState: 'parked' as FlightSurfaceState,
+      hasBeenAirborne: false,
+      takeoffGraceTimer: 0,
+      takeoffClimbTimer: 0,
+      vrCueShown: false,
+      landingAwardCooldown: 0,
+      landingsCount: 0,
       boostTimer: 0,
       boostCooldown: 0,
       flutterAnimTimer: 0,
@@ -655,8 +705,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       ringsCollected: 0,
       nextTargetRingIdx: 0,
       timeRemaining: FLIGHT_DURATION_SECONDS,
-      lastEventText: 'Infinite skies ahead — glide freely in any compass direction',
-      eventTextTimer: 3.5,
+      lastEventText: 'Parked on runway — increase speed (E / Shift) to 19 kts, then pull up to climb',
+      eventTextTimer: 5.0,
       hudSyncAccumulator: 0,
       titleOrbitAngle: 0,
       streamSeed: 4242,
@@ -670,7 +720,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
 
     /**
      * Finds a clear forward coordinate ahead of the plane's flight heading
-     * that doesn't collide with existing pooled islands.
+     * that doesn't collide with existing pooled islands or the permanent Home Runway.
      */
     const findClearSpawnXZ = (
       minClearance: number,
@@ -686,6 +736,15 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         const dist = minDist + nextStreamRand() * (maxDist - minDist);
         const cx = state.pos.x - Math.sin(spawnYaw) * dist;
         const cz = state.pos.z - Math.cos(spawnYaw) * dist;
+
+        // Keep permanent Home Runway airspace clear
+        if (
+          Math.abs(cx - RUNWAY_SPEC.centerX) < 34 + minClearance * 0.4 &&
+          cz > RUNWAY_MIN_Z - 28 &&
+          cz < RUNWAY_MAX_Z + 28
+        ) {
+          continue;
+        }
 
         let clear = true;
         for (let i = 0; i < islandInstances.length; i++) {
@@ -809,41 +868,69 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       state.nextTargetRingIdx = bestIdx;
     };
 
-    const resetFlight = () => {
-      // Offset guest glider slightly beside host so both partners spot each other immediately on launch
-      const spawnOffsetX = p2pRoleRef.current === 'guest' ? 10 : 0;
-      const spawnOffsetY = p2pRoleRef.current === 'guest' ? 1 : 0;
-      const spawnOffsetZ = p2pRoleRef.current === 'guest' ? 2 : 0;
-      state.pos.set(
-        INITIAL_PLANE_POS[0] + spawnOffsetX,
-        INITIAL_PLANE_POS[1] + spawnOffsetY,
-        INITIAL_PLANE_POS[2] + spawnOffsetZ
-      );
+    const getRunwayBayX = () => {
+      if (p2pRoleRef.current === 'host') return RUNWAY_SPEC.hostBayX;
+      if (p2pRoleRef.current === 'guest') return RUNWAY_SPEC.guestBayX;
+      return RUNWAY_SPEC.centerX;
+    };
+
+    const parkOnRunway = (message: string) => {
+      state.pos.set(getRunwayBayX(), RUNWAY_SURFACE_Y, RUNWAY_SPEC.startZ);
       state.yaw = 0;
-      state.pitch = -0.02;
+      state.pitch = 0.03;
       state.roll = 0;
       state.smoothPitchInput = 0;
       state.smoothRollInput = 0;
       state.yawVelocity = 0;
-      state.airspeed = 26;
-      throttleRef.current = 0.45;
+      state.airspeed = 0;
+      throttleRef.current = 0;
       state.verticalLift = 0;
+      state.flightState = 'parked';
+      state.takeoffGraceTimer = 0;
+      state.takeoffClimbTimer = 0;
+      state.vrCueShown = false;
       state.boostTimer = 0;
       state.boostCooldown = 0;
       state.flutterAnimTimer = 0;
       state.hitstopTimer = 0;
       state.cameraShake = 0;
-      state.islandHitCooldown = 0;
       state.inThermal = false;
       state.wasInThermal = false;
+      state.lastEventText = message;
+      state.eventTextTimer = 5.0;
+
+      _euler.set(state.pitch, state.yaw, state.roll, 'YXZ');
+      planeRig.group.position.copy(state.pos);
+      planeRig.group.rotation.copy(_euler);
+      planeRig.group.updateMatrixWorld(true);
+
+      _shadowAnchor.copy(state.pos);
+      sunLight.position.set(state.pos.x + 65, state.pos.y + 95, state.pos.z - 70);
+      sunLight.target.position.copy(state.pos);
+      sunLight.target.updateMatrixWorld();
+
+      _leftTipWorld.copy(planeRig.leftWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
+      _rightTipWorld.copy(planeRig.rightWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
+      leftTrail.resetTrail(_leftTipWorld);
+      rightTrail.resetTrail(_rightTipWorld);
+      leftTrail.mesh.visible = false;
+      rightTrail.mesh.visible = false;
+
+      camera.position.set(state.pos.x, state.pos.y + 3.2, state.pos.z + 10.5);
+      camera.lookAt(state.pos.x, state.pos.y + 0.6, state.pos.z - 14);
+    };
+
+    const resetFlight = () => {
+      state.hasBeenAirborne = false;
+      state.landingAwardCooldown = 0;
+      state.landingsCount = 0;
+      state.islandHitCooldown = 0;
       state.score = 0;
       state.combo = 1;
       state.comboTimer = 0;
       state.ringsCollected = 0;
       state.nextTargetRingIdx = 0;
       state.timeRemaining = FLIGHT_DURATION_SECONDS;
-      state.lastEventText = 'Flight launched — infinite archipelago unlocked';
-      state.eventTextTimer = 4.0;
       state.streamSeed = 4242;
 
       // Restore initial island positions
@@ -877,32 +964,44 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         c.group.position.set(...c.spec.position);
       });
 
-      _euler.set(state.pitch, state.yaw, state.roll, 'YXZ');
-      planeRig.group.position.copy(state.pos);
-      planeRig.group.rotation.copy(_euler);
-      planeRig.group.updateMatrixWorld(true);
-
-      _shadowAnchor.copy(state.pos);
-      sunLight.position.set(state.pos.x + 65, state.pos.y + 95, state.pos.z - 70);
-      sunLight.target.position.copy(state.pos);
-      sunLight.target.updateMatrixWorld();
-
-      _leftTipWorld.copy(planeRig.leftWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
-      _rightTipWorld.copy(planeRig.rightWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
-      leftTrail.resetTrail(_leftTipWorld);
-      rightTrail.resetTrail(_rightTipWorld);
-
-      camera.position.set(state.pos.x, state.pos.y + 3.2, state.pos.z + 10.5);
-      camera.lookAt(state.pos.x, state.pos.y + 0.5, state.pos.z - 12);
+      parkOnRunway('Ready on runway — increase speed (E / Shift / Space) to 19 kts, then pull up to climb');
     };
 
     resetFlightFnRef.current = resetFlight;
+    returnRunwayFnRef.current = () => {
+      parkOnRunway('Returned to runway — build speed to 19 kts, then pull up to climb');
+    };
+    takeoffFnRef.current = () => {
+      if (state.flightState === 'parked' || state.flightState === 'landed' || state.flightState === 'taxiing') {
+        if (state.airspeed >= 19.0) {
+          // Mouse/UI rotate assist once already at V_R rotation speed
+          state.pitch = Math.max(state.pitch, 0.16);
+          state.flutterAnimTimer = 0.35;
+        } else {
+          // Engage full takeoff thrust so speed builds smoothly down the runway
+          throttleRef.current = Math.max(throttleRef.current, 0.9);
+          state.flightState = 'taxiing';
+          state.flutterAnimTimer = 0.28;
+          state.lastEventText = 'Takeoff power set — build to 19 kts, then pull up to climb!';
+          state.eventTextTimer = 3.2;
+          audioEngine.playFlutterBoost();
+        }
+      }
+    };
     regroupFnRef.current = () => {
       const remote = remotePeerRef.current;
       if (!remote.connected || !remote.hasPose) return;
-      // Place local glider gracefully 16m behind and slightly above partner's wing
+      // If partner is parked on the runway, park next to them on the runway!
+      if (isOverRunwayDeck(remote.x, remote.z) && remote.airspeed < 5) {
+        parkOnRunway(`Parked beside ${remote.name} on the runway`);
+        return;
+      }
+      // Otherwise place local glider gracefully 16m behind and slightly above partner's wing
       const behindX = Math.sin(remote.yaw) * 16 + Math.cos(remote.yaw) * 5;
       const behindZ = Math.cos(remote.yaw) * 16 - Math.sin(remote.yaw) * 5;
+      state.flightState = 'airborne';
+      state.hasBeenAirborne = true;
+      state.takeoffGraceTimer = 1.0;
       state.pos.set(
         remote.x + behindX,
         THREE.MathUtils.clamp(remote.y + 2.2, PLAYABLE_MIN_ALTITUDE + 2, PLAYABLE_MAX_ALTITUDE - 4),
@@ -912,6 +1011,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       state.pitch = THREE.MathUtils.clamp(remote.pitch, -0.3, 0.3);
       state.roll = 0;
       state.airspeed = Math.max(24, remote.airspeed);
+      throttleRef.current = Math.max(0.45, throttleRef.current);
       state.lastEventText = `Regrouped alongside ${remote.name}`;
       state.eventTextTimer = 2.8;
 
@@ -923,6 +1023,8 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       _rightTipWorld.copy(planeRig.rightWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
       leftTrail.resetTrail(_leftTipWorld);
       rightTrail.resetTrail(_rightTipWorld);
+      leftTrail.mesh.visible = true;
+      rightTrail.mesh.visible = true;
     };
     resetFlight();
 
@@ -1031,10 +1133,13 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       const elapsed = clock.getElapsedTime();
       const currentPhase = phaseRef.current;
 
-      // Gently drift clouds
+      // Gently drift clouds & animate Origami Runway windsock + control tower radar
       for (const c of cloudObjects) {
         c.group.position.x += c.spec.speed * dt;
       }
+      runwayObj.radarDishGroup.rotation.y += dt * 1.15;
+      runwayObj.windsockGroup.rotation.y = Math.sin(elapsed * 2.1) * 0.22;
+      runwayObj.windsockGroup.rotation.z = -0.12 + Math.sin(elapsed * 3.8) * 0.08;
 
       // Animate InstancedMesh thermal particles
       _dummyScale.set(1, 1, 1);
@@ -1109,39 +1214,38 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       }
 
       if (currentPhase === 'title') {
-        state.titleOrbitAngle += dt * 0.16;
-        const orbitR = 54;
-        const px = Math.cos(state.titleOrbitAngle) * orbitR;
-        const pz = Math.sin(state.titleOrbitAngle) * orbitR;
-        const py = 36 + Math.sin(elapsed * 0.9) * 3.2;
+        // Keep the paper plane parked on the Origami Sky Runway while the camera gently orbits
+        const bayX = getRunwayBayX();
+        state.pos.set(bayX, RUNWAY_SURFACE_Y, RUNWAY_SPEC.startZ);
+        state.yaw = 0;
+        state.pitch = 0.03;
+        state.roll = 0;
+        state.airspeed = 0;
 
-        planeRig.group.position.set(px, py, pz);
-        const tangentYaw = -state.titleOrbitAngle;
-        _euler.set(
-          Math.cos(elapsed * 0.9) * 0.06,
-          tangentYaw,
-          0.32 + Math.sin(elapsed * 1.4) * 0.08,
-          'YXZ'
-        );
+        planeRig.group.position.copy(state.pos);
+        _euler.set(0.03, 0, 0, 'YXZ');
         planeRig.group.rotation.copy(_euler);
+        planeRig.leftWingGroup.rotation.z = Math.sin(elapsed * 2.2) * 0.008;
+        planeRig.rightWingGroup.rotation.z = -Math.sin(elapsed * 2.2) * 0.008;
         planeRig.group.updateMatrixWorld(true);
+        leftTrail.mesh.visible = false;
+        rightTrail.mesh.visible = false;
 
-        _right.set(1, 0, 0).applyQuaternion(planeRig.group.quaternion);
-        _leftTipWorld.copy(planeRig.leftWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
-        _rightTipWorld.copy(planeRig.rightWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
-        leftTrail.updateTrail(_leftTipWorld, _right, 0.13);
-        rightTrail.updateTrail(_rightTipWorld, _right, 0.13);
+        state.titleOrbitAngle += dt * 0.18;
+        const camAngle = 0.55 + Math.sin(state.titleOrbitAngle) * 0.52;
+        const camDist = 22;
+        const camX = RUNWAY_SPEC.centerX + Math.sin(camAngle) * camDist;
+        const camZ = RUNWAY_SPEC.startZ + Math.cos(camAngle) * camDist * 0.92;
+        const camY = RUNWAY_SURFACE_Y + 7.5 + Math.sin(elapsed * 0.55) * 1.1;
 
-        const camX = px + Math.cos(state.titleOrbitAngle - 0.35) * 13;
-        const camZ = pz + Math.sin(state.titleOrbitAngle - 0.35) * 13;
-        camera.position.set(camX, py + 3.5, camZ);
+        camera.position.set(camX, camY, camZ);
         camera.up.set(0, 1, 0);
-        camera.lookAt(px * 0.6, py - 1.0, pz * 0.6);
+        camera.lookAt(RUNWAY_SPEC.centerX, RUNWAY_SURFACE_Y + 1.2, RUNWAY_SPEC.centerZ + 4);
         skyDome.position.copy(camera.position);
         sunDisc.position.set(camera.position.x + 190, camera.position.y + 150, camera.position.z - 340);
         sunDisc.lookAt(camera.position);
 
-        audioEngine.updateWind(20, false, false);
+        audioEngine.updateWind(0, false, false);
       } else if (currentPhase === 'playing') {
         if (state.hitstopTimer > 0) {
           state.hitstopTimer -= dt;
@@ -1216,139 +1320,359 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             );
           }
 
-          // Spacebar or Touch Button Paper-Flutter Boost
+          const brakeHeld = heldKeys.has('KeyB');
+          if (state.takeoffGraceTimer > 0) {
+            state.takeoffGraceTimer = Math.max(0, state.takeoffGraceTimer - dt);
+          }
+          if (state.takeoffClimbTimer > 0) {
+            state.takeoffClimbTimer = Math.max(0, state.takeoffClimbTimer - dt);
+          }
+          if (state.landingAwardCooldown > 0) {
+            state.landingAwardCooldown = Math.max(0, state.landingAwardCooldown - dt);
+          }
+
+          // Spacebar or Touch Button: Takeoff Power (TO/GA) on runway, Paper-Flutter Boost when airborne
           if (state.boostCooldown > 0) {
             state.boostCooldown = Math.max(0, state.boostCooldown - dt);
           }
-          if ((justPressedBoost || touch.boostRequested) && state.boostCooldown <= 0) {
-            state.boostCooldown = BOOST_COOLDOWN_SECONDS;
-            state.boostTimer = Math.max(state.boostTimer, 1.45);
-            state.flutterAnimTimer = 0.55;
-            state.airspeed = Math.min(64, state.airspeed + 12.5);
-            state.lastEventText = 'Paper-Flutter Boost!';
-            state.eventTextTimer = 2.0;
-            audioEngine.playFlutterBoost();
+          if (justPressedBoost || touch.boostRequested) {
+            if (state.flightState !== 'airborne') {
+              throttleRef.current = Math.max(throttleRef.current, 0.9);
+              state.flightState = 'taxiing';
+              state.flutterAnimTimer = 0.28;
+              const climbKeyHint = invertPitchRef.current ? 'W / ↑' : 'S / ↓';
+              state.lastEventText =
+                state.airspeed >= 19.0
+                  ? `V_R reached! Pull up (${climbKeyHint}) to climb off the runway!`
+                  : `Takeoff thrust engaged — reach 19 kts, then pull up (${climbKeyHint}) to climb!`;
+              state.eventTextTimer = 3.2;
+              audioEngine.playFlutterBoost();
+            } else if (state.boostCooldown <= 0) {
+              state.boostCooldown = BOOST_COOLDOWN_SECONDS;
+              state.boostTimer = Math.max(state.boostTimer, 1.45);
+              state.flutterAnimTimer = 0.55;
+              state.airspeed = Math.min(64, state.airspeed + 12.5);
+              state.lastEventText = 'Paper-Flutter Boost!';
+              state.eventTextTimer = 2.0;
+              audioEngine.playFlutterBoost();
+            }
           }
           justPressedBoost = false;
           touch.boostRequested = false;
 
-          // 2. Silky-Smooth Arcade Glider Attitude Kinematics
-          const targetRoll = state.smoothRollInput * 0.82;
-          state.roll = THREE.MathUtils.damp(state.roll, targetRoll, 7.5, dt);
+          if (state.flightState !== 'airborne') {
+            // =================================================================
+            // GROUNDED RUNWAY PHYSICS (Real Acceleration Roll → V_R → Rotate & Climb)
+            // =================================================================
+            const VR_SPEED = 19.0;
+            state.inThermal = false;
+            state.wasInThermal = false;
+            state.verticalLift = 0;
 
-          if (Math.abs(state.smoothPitchInput) > 0.03) {
-            state.pitch = THREE.MathUtils.clamp(
-              state.pitch + state.smoothPitchInput * 1.38 * dt,
-              -0.72,
-              0.68
+            if (throttleRef.current > 0.04 && (state.flightState === 'parked' || state.flightState === 'landed')) {
+              state.flightState = 'taxiing';
+            }
+
+            // Progressive runway thrust acceleration (builds realistically from 0 up to 42 kts)
+            const targetRollSpeed =
+              throttleRef.current > 0.03 ? THREE.MathUtils.lerp(3.5, 42.0, throttleRef.current) : 0;
+            const groundAccelRate = targetRollSpeed > state.airspeed ? 1.05 : 2.15;
+            const brakeDecel = brakeHeld || (decelHeld && throttleRef.current <= 0.04) ? 15.0 : 0;
+
+            state.airspeed = THREE.MathUtils.clamp(
+              state.airspeed + (targetRollSpeed - state.airspeed) * groundAccelRate * dt - brakeDecel * dt,
+              0,
+              44.0
             );
-          } else {
-            state.pitch = THREE.MathUtils.damp(state.pitch, -0.025, 1.85, dt);
-          }
 
-          const desiredYawRate = state.roll * 1.44 * (0.75 + (state.airspeed / 45) * 0.35);
-          state.yawVelocity = THREE.MathUtils.damp(state.yawVelocity, desiredYawRate, 11.0, dt);
-          state.yaw += state.yawVelocity * dt;
+            // Trigger V_R audio/HUD callout as soon as rotation speed is reached during takeoff roll
+            if (state.airspeed >= VR_SPEED && throttleRef.current > 0.25 && !state.vrCueShown) {
+              state.vrCueShown = true;
+              const climbKeyHint = invertPitchRef.current ? 'W / ↑' : 'S / ↓';
+              state.lastEventText = `V_R (${Math.round(state.airspeed)} kts) — Pull up (${climbKeyHint}) to rotate & climb!`;
+              state.eventTextTimer = 3.4;
+            } else if (state.airspeed < VR_SPEED - 3) {
+              state.vrCueShown = false;
+            }
 
-          // 3. Player-Controlled Throttle + Energy-State Glider Airspeed Physics
-          const gravityAccel = -Math.sin(state.pitch) * 21.0;
-          const cruiseSpeed = THREE.MathUtils.lerp(13.0, 44.0, throttleRef.current);
-          const targetBaseSpeed =
-            state.boostTimer > 0 ? Math.max(46, cruiseSpeed + 14) : cruiseSpeed;
-          const dragAccel = (targetBaseSpeed - state.airspeed) * 1.55;
-          state.airspeed = THREE.MathUtils.clamp(
-            state.airspeed + (gravityAccel + dragAccel) * dt,
-            11.5,
-            64.0
-          );
-
-          if (state.boostTimer > 0) {
-            state.boostTimer = Math.max(0, state.boostTimer - dt);
-          }
-
-          // 4. Thermal Updraft Detection & Lift
-          state.inThermal = false;
-          let activeThermalLift = 0;
-          for (const thermal of thermalObjects) {
-            const dx = state.pos.x - thermal.group.position.x;
-            const dz = state.pos.z - thermal.group.position.z;
-            const distSq = dx * dx + dz * dz;
-            const r = thermal.spec.radius + 1.5;
-            if (
-              distSq <= r * r &&
-              state.pos.y >= thermal.group.position.y - 4 &&
-              state.pos.y <= thermal.group.position.y + thermal.spec.height + 6
-            ) {
-              state.inThermal = true;
-              const falloff = 1 - Math.sqrt(distSq) / (r + 2);
-              activeThermalLift = Math.max(
-                activeThermalLift,
-                thermal.spec.liftStrength * (0.65 + 0.35 * falloff)
+            // Keep wings flat on the runway deck and allow smooth nosewheel steering while rolling
+            state.roll = THREE.MathUtils.damp(state.roll, 0, 12.0, dt);
+            if (state.airspeed > 0.4) {
+              const steerScale = Math.min(1.0, state.airspeed / 10.0) * (1.0 - Math.min(0.45, state.airspeed / 60.0));
+              state.yawVelocity = THREE.MathUtils.damp(
+                state.yawVelocity,
+                state.smoothRollInput * 1.1 * steerScale,
+                10.0,
+                dt
               );
+              state.yaw += state.yawVelocity * dt;
+            } else {
+              state.yawVelocity = 0;
             }
-          }
 
-          if (state.inThermal && !state.wasInThermal) {
-            audioEngine.playThermalEnter();
-            state.lastEventText = 'Rising on a Warm Thermal Updraft!';
-            state.eventTextTimer = 2.4;
-          }
-          state.wasInThermal = state.inThermal;
-
-          state.verticalLift = THREE.MathUtils.damp(
-            state.verticalLift,
-            activeThermalLift,
-            5.0,
-            dt
-          );
-
-          // 5. Advance Plane Position (No Horizontal Boundary — Infinite World!)
-          _euler.set(state.pitch, state.yaw, state.roll, 'YXZ');
-          _quat.setFromEuler(_euler);
-          _forward.set(0, 0, -1).applyQuaternion(_quat);
-
-          const liftRatio = THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35);
-          const naturalSink = -1.05 / liftRatio;
-
-          state.pos.addScaledVector(_forward, state.airspeed * dt);
-          state.pos.y += (state.verticalLift + naturalSink) * dt;
-
-          // Keep vertical altitude between lower cloud floor and upper stratosphere
-          if (state.pos.y < PLAYABLE_MIN_ALTITUDE + 1.5) {
-            const floorFactor = THREE.MathUtils.clamp(
-              (PLAYABLE_MIN_ALTITUDE + 1.5 - state.pos.y) / 1.5,
-              0,
-              1
-            );
-            state.pitch = THREE.MathUtils.damp(state.pitch, 0.16, 8 * floorFactor + 2, dt);
-            if (state.pos.y < PLAYABLE_MIN_ALTITUDE) {
-              state.pos.y = PLAYABLE_MIN_ALTITUDE;
+            // Aerodynamic elevator authority: nose stays down when slow, rotates smoothly as you pull up past V_R
+            if (state.airspeed >= VR_SPEED && state.smoothPitchInput > 0.05) {
+              const rotateRate = 0.52 + Math.min(0.48, (state.airspeed - VR_SPEED) * 0.025);
+              state.pitch = THREE.MathUtils.clamp(
+                state.pitch + state.smoothPitchInput * rotateRate * dt,
+                0.02,
+                0.34
+              );
+            } else if (state.airspeed >= 11.0 && state.smoothPitchInput > 0.06) {
+              // Subtle pre-V_R elevator lighten feel (not enough lift to leave deck yet)
+              const preVrLift = ((state.airspeed - 11.0) / (VR_SPEED - 11.0)) * 0.055;
+              state.pitch = THREE.MathUtils.damp(
+                state.pitch,
+                0.025 + state.smoothPitchInput * preVrLift,
+                7.0,
+                dt
+              );
+            } else {
+              // Nose settles back onto runway when climb input is released
+              state.pitch = THREE.MathUtils.damp(state.pitch, 0.025, 8.5, dt);
             }
-          } else if (state.pos.y > PLAYABLE_MAX_ALTITUDE - 4) {
-            const ceilFactor = THREE.MathUtils.clamp(
-              (state.pos.y - (PLAYABLE_MAX_ALTITUDE - 4)) / 4,
-              0,
-              1
+
+            // Advance along the runway deck surface
+            state.pos.x -= Math.sin(state.yaw) * state.airspeed * dt;
+            state.pos.z -= Math.cos(state.yaw) * state.airspeed * dt;
+            state.pos.y = RUNWAY_SURFACE_Y;
+
+            // Check full stop on runway
+            if (state.airspeed < 0.35 && throttleRef.current <= 0.03) {
+              state.airspeed = 0;
+              if (state.flightState === 'taxiing') {
+                if (state.hasBeenAirborne) {
+                  state.flightState = 'landed';
+                  if (state.landingAwardCooldown <= 0) {
+                    state.landingsCount += 1;
+                    state.score += 250;
+                    state.landingAwardCooldown = 10.0;
+                    spawnConfettiBurst(state.pos, 22);
+                    audioEngine.playRingChime(3, true);
+                    state.lastEventText =
+                      'Clean Runway Landing! +250 pts — Build speed & pull up to take off again';
+                    state.eventTextTimer = 4.2;
+                  }
+                } else {
+                  state.flightState = 'parked';
+                }
+              }
+            }
+
+            // Real Aerodynamic Liftoff: requires speed >= V_R (19 kts) + pilot nose-up rotation (>= 0.135 rad)
+            // OR rolling off the far edge of the floating sky runway island
+            const overDeck = isOverRunwayDeck(state.pos.x, state.pos.z);
+            const aerodynamicLiftoff = state.airspeed >= VR_SPEED && state.pitch >= 0.135;
+            if (aerodynamicLiftoff || !overDeck) {
+              state.flightState = 'airborne';
+              state.hasBeenAirborne = true;
+              state.vrCueShown = false;
+              state.takeoffGraceTimer = 1.65;
+              if (aerodynamicLiftoff) {
+                // Smooth continuous unstick preserving pilot's rotation pitch with positive climb lift
+                state.takeoffClimbTimer = 2.4;
+                state.verticalLift = 1.5 + Math.min(2.6, (state.airspeed - VR_SPEED) * 0.16);
+                state.pos.y = RUNWAY_SURFACE_Y + 0.14;
+                spawnConfettiBurst(state.pos, 6);
+                audioEngine.playTakeoff();
+                state.lastEventText =
+                  'Liftoff! Positive climb — keep climbing into the sky!';
+                state.eventTextTimer = 3.2;
+              } else {
+                // Departed off the floating sky runway cliff lip
+                state.takeoffClimbTimer = state.airspeed >= 17 ? 1.0 : 0;
+                state.airspeed = Math.max(14.5, state.airspeed);
+                throttleRef.current = Math.max(0.4, throttleRef.current);
+                if (state.airspeed < 17) {
+                  state.pitch = Math.min(state.pitch, -0.05);
+                }
+                audioEngine.playTakeoff();
+                state.lastEventText =
+                  'Airborne off the runway lip — pull up to climb or circle back to land';
+                state.eventTextTimer = 3.2;
+              }
+            }
+          } else {
+            // =================================================================
+            // AIRBORNE GLIDER PHYSICS + CLIMB-OUT LIFT & RUNWAY TOUCHDOWN
+            // =================================================================
+            const targetRoll = state.smoothRollInput * 0.82;
+            state.roll = THREE.MathUtils.damp(state.roll, targetRoll, 7.5, dt);
+
+            if (Math.abs(state.smoothPitchInput) > 0.03) {
+              state.pitch = THREE.MathUtils.clamp(
+                state.pitch + state.smoothPitchInput * 1.38 * dt,
+                -0.72,
+                0.68
+              );
+            } else {
+              state.pitch = THREE.MathUtils.damp(state.pitch, -0.025, 1.85, dt);
+            }
+
+            const desiredYawRate = state.roll * 1.44 * (0.75 + (state.airspeed / 45) * 0.35);
+            state.yawVelocity = THREE.MathUtils.damp(state.yawVelocity, desiredYawRate, 11.0, dt);
+            state.yaw += state.yawVelocity * dt;
+
+            // Player-Controlled Throttle + Energy-State Glider Airspeed Physics
+            // Stronger climb sustain when throttle is high so takeoff climb-out feels powerful
+            const climbGravityFactor = state.pitch > 0 ? 15.5 : 21.0;
+            const gravityAccel = -Math.sin(state.pitch) * climbGravityFactor;
+            const cruiseSpeed = THREE.MathUtils.lerp(13.0, 45.0, throttleRef.current);
+            const targetBaseSpeed =
+              state.boostTimer > 0 ? Math.max(48, cruiseSpeed + 14) : cruiseSpeed;
+            const dragAccel = (targetBaseSpeed - state.airspeed) * 1.65;
+            const airBrake = brakeHeld ? 10.5 : 0;
+            state.airspeed = THREE.MathUtils.clamp(
+              state.airspeed + (gravityAccel + dragAccel - airBrake) * dt,
+              11.5,
+              64.0
             );
-            state.pitch = THREE.MathUtils.damp(state.pitch, -0.14, 8 * ceilFactor + 2, dt);
-            if (state.pos.y > PLAYABLE_MAX_ALTITUDE) {
-              state.pos.y = PLAYABLE_MAX_ALTITUDE;
+
+            if (state.boostTimer > 0) {
+              state.boostTimer = Math.max(0, state.boostTimer - dt);
+            }
+
+            // Thermal Updraft Detection & Lift
+            state.inThermal = false;
+            let activeThermalLift = 0;
+            for (const thermal of thermalObjects) {
+              const dx = state.pos.x - thermal.group.position.x;
+              const dz = state.pos.z - thermal.group.position.z;
+              const distSq = dx * dx + dz * dz;
+              const r = thermal.spec.radius + 1.5;
+              if (
+                distSq <= r * r &&
+                state.pos.y >= thermal.group.position.y - 4 &&
+                state.pos.y <= thermal.group.position.y + thermal.spec.height + 6
+              ) {
+                state.inThermal = true;
+                const falloff = 1 - Math.sqrt(distSq) / (r + 2);
+                activeThermalLift = Math.max(
+                  activeThermalLift,
+                  thermal.spec.liftStrength * (0.65 + 0.35 * falloff)
+                );
+              }
+            }
+
+            if (state.inThermal && !state.wasInThermal) {
+              audioEngine.playThermalEnter();
+              state.lastEventText = 'Rising on a Warm Thermal Updraft!';
+              state.eventTextTimer = 2.4;
+            }
+            state.wasInThermal = state.inThermal;
+
+            state.verticalLift = THREE.MathUtils.damp(
+              state.verticalLift,
+              activeThermalLift,
+              5.0,
+              dt
+            );
+
+            // Advance Plane Position (Infinite Horizontal Sky + Smooth Takeoff Climb-Out Lift)
+            _euler.set(state.pitch, state.yaw, state.roll, 'YXZ');
+            _quat.setFromEuler(_euler);
+            _forward.set(0, 0, -1).applyQuaternion(_quat);
+
+            const liftRatio = THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35);
+            const naturalSink = -1.05 / liftRatio;
+            const takeoffClimbBonus =
+              state.takeoffClimbTimer > 0 && state.pitch > 0.04
+                ? (state.takeoffClimbTimer / 2.4) * Math.max(0, throttleRef.current - 0.3) * 3.4
+                : 0;
+
+            state.pos.addScaledVector(_forward, state.airspeed * dt);
+            state.pos.y += (state.verticalLift + takeoffClimbBonus + naturalSink) * dt;
+
+            // Keep vertical altitude between lower cloud floor and upper stratosphere
+            if (state.pos.y < PLAYABLE_MIN_ALTITUDE + 1.5) {
+              const floorFactor = THREE.MathUtils.clamp(
+                (PLAYABLE_MIN_ALTITUDE + 1.5 - state.pos.y) / 1.5,
+                0,
+                1
+              );
+              state.pitch = THREE.MathUtils.damp(state.pitch, 0.16, 8 * floorFactor + 2, dt);
+              if (state.pos.y < PLAYABLE_MIN_ALTITUDE) {
+                state.pos.y = PLAYABLE_MIN_ALTITUDE;
+              }
+            } else if (state.pos.y > PLAYABLE_MAX_ALTITUDE - 4) {
+              const ceilFactor = THREE.MathUtils.clamp(
+                (state.pos.y - (PLAYABLE_MAX_ALTITUDE - 4)) / 4,
+                0,
+                1
+              );
+              state.pitch = THREE.MathUtils.damp(state.pitch, -0.14, 8 * ceilFactor + 2, dt);
+              if (state.pos.y > PLAYABLE_MAX_ALTITUDE) {
+                state.pos.y = PLAYABLE_MAX_ALTITUDE;
+              }
+            }
+
+            // Runway Touchdown & Underbelly Protection
+            if (state.takeoffGraceTimer <= 0 && isOverRunwayDeck(state.pos.x, state.pos.z)) {
+              if (state.pos.y <= RUNWAY_SURFACE_Y + 0.95 && state.pos.y >= RUNWAY_SPEC.deckY - 1.5) {
+                const safeSpeed = state.airspeed <= 34.5;
+                const safeWings = Math.abs(state.roll) <= 0.68;
+                const safePitch = state.pitch >= -0.48;
+
+                if (safeSpeed && safeWings && safePitch) {
+                  // Smooth Touchdown onto the Origami Runway!
+                  state.flightState = 'taxiing';
+                  state.pos.y = RUNWAY_SURFACE_Y;
+                  state.pitch = 0.03;
+                  state.roll = 0;
+                  state.verticalLift = 0;
+                  state.boostTimer = 0;
+                  throttleRef.current = 0;
+                  audioEngine.playTouchdown();
+                  spawnConfettiBurst(state.pos, 10);
+                  state.lastEventText =
+                    'Touchdown! Rolling to a stop (hold B to brake, or E / Space to take off)';
+                  state.eventTextTimer = 3.8;
+                } else {
+                  // Too fast or steep: gentle touch-and-go bounce with helpful feedback
+                  state.pos.y = RUNWAY_SURFACE_Y + 1.3;
+                  state.pitch = Math.max(0.16, state.pitch + 0.22);
+                  state.airspeed = Math.max(16, state.airspeed * 0.84);
+                  state.takeoffGraceTimer = 0.75;
+                  state.cameraShake = 0.45;
+                  audioEngine.playPaperCrumple();
+                  state.lastEventText =
+                    'Too fast to land — slow below 34 kts (Q / Slider) & level your wings!';
+                  state.eventTextTimer = 3.0;
+                }
+              } else if (
+                state.pos.y < RUNWAY_SPEC.deckY - 1.5 &&
+                state.pos.y > RUNWAY_SPEC.deckY - 19
+              ) {
+                // Deflect smoothly off the rocky floating island cliff beneath the runway
+                const sideSign = state.pos.x >= RUNWAY_SPEC.centerX ? 1 : -1;
+                state.pos.x = RUNWAY_SPEC.centerX + sideSign * (RUNWAY_HALF_W + 2.6);
+                state.cameraShake = 0.45;
+                audioEngine.playPaperCrumple();
+              }
             }
           }
 
           // 6. Stream Infinite Pooled Islands, Rings, Thermals & Clouds around the plane
           updateInfiniteWorldStream();
 
-          // 7. Wing Flutter Animation
+          // 7. Wing Flutter & Aerodynamic Lift Flex Animation
           if (state.flutterAnimTimer > 0) {
             state.flutterAnimTimer = Math.max(0, state.flutterAnimTimer - dt);
             const flap = Math.sin(state.flutterAnimTimer * 48) * 0.24;
             planeRig.leftWingGroup.rotation.z = flap;
             planeRig.rightWingGroup.rotation.z = -flap;
           } else {
-            const subtleFlex = Math.sin(elapsed * 8) * 0.015 * (state.airspeed / 30);
-            planeRig.leftWingGroup.rotation.z = subtleFlex;
-            planeRig.rightWingGroup.rotation.z = -subtleFlex;
+            const liftFlex =
+              state.airspeed > 10
+                ? Math.min(0.08, (state.airspeed - 10) * 0.0028) *
+                  (state.flightState !== 'airborne' ? 0.85 : 1.0 + Math.max(0, state.pitch) * 1.2)
+                : 0;
+            const subtleFlex =
+              state.airspeed > 2
+                ? Math.sin(elapsed * 8) * 0.015 * (state.airspeed / 30)
+                : Math.sin(elapsed * 2.2) * 0.006;
+            planeRig.leftWingGroup.rotation.z = liftFlex + subtleFlex;
+            planeRig.rightWingGroup.rotation.z = -(liftFlex + subtleFlex);
           }
 
           // Commit plane transform
@@ -1366,7 +1690,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             sunLight.target.updateMatrixWorld();
           }
 
-          // Update Dual Wingtip Ribbon Trails
+          // Update Dual Wingtip Ribbon Trails (hidden while parked/stopped on runway)
           _right.set(1, 0, 0).applyQuaternion(_quat);
           _leftTipWorld
             .copy(planeRig.leftWingtipLocal)
@@ -1374,70 +1698,83 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           _rightTipWorld
             .copy(planeRig.rightWingtipLocal)
             .applyMatrix4(planeRig.group.matrixWorld);
-          const trailWidth = state.boostTimer > 0 ? 0.22 : 0.13;
-          leftTrail.updateTrail(_leftTipWorld, _right, trailWidth);
-          rightTrail.updateTrail(_rightTipWorld, _right, trailWidth);
+          if (state.airspeed >= 6) {
+            if (!leftTrail.mesh.visible) {
+              leftTrail.resetTrail(_leftTipWorld);
+              rightTrail.resetTrail(_rightTipWorld);
+              leftTrail.mesh.visible = true;
+              rightTrail.mesh.visible = true;
+            }
+            const trailWidth = state.boostTimer > 0 ? 0.22 : 0.13;
+            leftTrail.updateTrail(_leftTipWorld, _right, trailWidth);
+            rightTrail.updateTrail(_rightTipWorld, _right, trailWidth);
+          } else if (leftTrail.mesh.visible) {
+            leftTrail.mesh.visible = false;
+            rightTrail.mesh.visible = false;
+          }
 
-          // 8. Target Ring Detection
-          for (let i = 0; i < ringObjects.length; i++) {
-            const ringObj = ringObjects[i];
-            if (ringObj.collected) continue;
+          // 8. Target Ring Detection (Airborne)
+          if (state.flightState === 'airborne') {
+            for (let i = 0; i < ringObjects.length; i++) {
+              const ringObj = ringObjects[i];
+              if (ringObj.collected) continue;
 
-            const dist = state.pos.distanceTo(ringObj.group.position);
-            if (dist <= ringObj.spec.radius + 1.85) {
-              ringObj.collected = true;
-              ringObj.group.visible = false;
-              ringObj.respawnTimer = 8.0;
+              const dist = state.pos.distanceTo(ringObj.group.position);
+              if (dist <= ringObj.spec.radius + 1.85) {
+                ringObj.collected = true;
+                ringObj.group.visible = false;
+                ringObj.respawnTimer = 8.0;
 
-              if (state.comboTimer > 0) {
-                state.combo = Math.min(8, state.combo + 1);
-              } else {
-                state.combo = 1;
+                if (state.comboTimer > 0) {
+                  state.combo = Math.min(8, state.combo + 1);
+                } else {
+                  state.combo = 1;
+                }
+                state.comboTimer = COMBO_WINDOW_SECONDS;
+                state.ringsCollected += 1;
+
+                const basePoints = ringObj.spec.type === 'gold' ? 150 : 100;
+                const earned = basePoints * state.combo;
+                state.score += earned;
+
+                state.boostTimer = Math.max(state.boostTimer, 1.75);
+                state.airspeed = Math.min(64, state.airspeed + 10.5);
+
+                spawnConfettiBurst(ringObj.group.position, 30);
+                audioEngine.playRingChime(state.combo, ringObj.spec.type === 'gold');
+
+                state.lastEventText = `${
+                  ringObj.spec.type === 'gold' ? 'Golden Ring' : 'Coral Ring'
+                } +${earned} pts (${state.combo}x Combo!)`;
+                state.eventTextTimer = 2.6;
+
+                // Immediately recycle this collected ring ahead in the infinite flight path
+                const [nx, nz] = findClearSpawnXZ(12, 125, 200, 1.15);
+                const ny = 24 + nextStreamRand() * 26;
+                ringObj.group.position.set(nx, ny, nz);
+                ringObj.group.lookAt(
+                  nx - Math.sin(state.yaw) * 25,
+                  ny,
+                  nz - Math.cos(state.yaw) * 25
+                );
+                ringObj.collected = false;
+                ringObj.group.visible = true;
+
+                if (state.ringsCollected >= ringObjects.length && modeRef.current === 'trial') {
+                  const timeBonus = Math.round(state.timeRemaining * 25);
+                  state.score += timeBonus;
+                  audioEngine.updateWind(20, false, false);
+                  onPhaseChangeRef.current('ended', 'victory');
+                }
+                break;
               }
-              state.comboTimer = COMBO_WINDOW_SECONDS;
-              state.ringsCollected += 1;
-
-              const basePoints = ringObj.spec.type === 'gold' ? 150 : 100;
-              const earned = basePoints * state.combo;
-              state.score += earned;
-
-              state.boostTimer = Math.max(state.boostTimer, 1.75);
-              state.airspeed = Math.min(64, state.airspeed + 10.5);
-
-              spawnConfettiBurst(ringObj.group.position, 30);
-              audioEngine.playRingChime(state.combo, ringObj.spec.type === 'gold');
-
-              state.lastEventText = `${
-                ringObj.spec.type === 'gold' ? 'Golden Ring' : 'Coral Ring'
-              } +${earned} pts (${state.combo}x Combo!)`;
-              state.eventTextTimer = 2.6;
-
-              // Immediately recycle this collected ring ahead in the infinite flight path
-              const [nx, nz] = findClearSpawnXZ(12, 125, 200, 1.15);
-              const ny = 24 + nextStreamRand() * 26;
-              ringObj.group.position.set(nx, ny, nz);
-              ringObj.group.lookAt(
-                nx - Math.sin(state.yaw) * 25,
-                ny,
-                nz - Math.cos(state.yaw) * 25
-              );
-              ringObj.collected = false;
-              ringObj.group.visible = true;
-
-              if (state.ringsCollected >= ringObjects.length && modeRef.current === 'trial') {
-                const timeBonus = Math.round(state.timeRemaining * 25);
-                state.score += timeBonus;
-                audioEngine.updateWind(20, false, false);
-                onPhaseChangeRef.current('ended', 'victory');
-              }
-              break;
             }
           }
 
-          // 9. Pooled Floating Island Collision / Clip Detection
+          // 9. Pooled Floating Island Collision / Clip Detection (Airborne)
           if (state.islandHitCooldown > 0) {
             state.islandHitCooldown = Math.max(0, state.islandHitCooldown - dt);
-          } else {
+          } else if (state.flightState === 'airborne') {
             for (const isl of islandInstances) {
               const dx = state.pos.x - isl.x;
               const dz = state.pos.z - isl.z;
@@ -1487,7 +1824,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             }
           }
 
-          // 10. Update Timers & Combo Window
+          // 10. Update Timers & Combo Window (Ring Trial timer waits until you take off!)
           if (state.comboTimer > 0) {
             state.comboTimer = Math.max(0, state.comboTimer - dt);
             if (state.comboTimer === 0 && state.combo > 1) {
@@ -1502,7 +1839,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             }
           }
 
-          if (modeRef.current === 'trial') {
+          if (modeRef.current === 'trial' && state.hasBeenAirborne) {
             state.timeRemaining = Math.max(0, state.timeRemaining - dt);
             if (state.timeRemaining <= 0) {
               audioEngine.updateWind(20, false, false);
@@ -1520,9 +1857,19 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           _camTargetPos.copy(_fpvLocalEye).applyMatrix4(planeRig.group.matrixWorld);
           _lookAtTarget.copy(_fpvLocalLook).applyMatrix4(planeRig.group.matrixWorld);
 
-          if (state.cameraShake > 0.001) {
-            _camTargetPos.x += (Math.random() - 0.5) * state.cameraShake * 0.25;
-            _camTargetPos.y += (Math.random() - 0.5) * state.cameraShake * 0.25;
+          // Subtle speed-scaled tarmac rolling vibration that disappears cleanly into smooth air at liftoff!
+          const runwayRumble =
+            state.flightState !== 'airborne' && state.airspeed > 3.5
+              ? Math.min(1, (state.airspeed - 3.5) / 22) * 0.045
+              : 0;
+
+          if (state.cameraShake > 0.001 || runwayRumble > 0) {
+            const shakeX = (Math.random() - 0.5) * state.cameraShake * 0.25;
+            const shakeY =
+              (Math.random() - 0.5) * state.cameraShake * 0.25 +
+              Math.sin(elapsed * 42) * runwayRumble;
+            _camTargetPos.x += shakeX;
+            _camTargetPos.y += shakeY;
             state.cameraShake = THREE.MathUtils.damp(state.cameraShake, 0, 10, dt);
           }
 
@@ -1531,19 +1878,29 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           camera.up.lerp(_up, 1 - Math.exp(-18 * dt));
           camera.lookAt(_lookAtTarget);
 
-          const speedExtraFov = Math.max(0, (state.airspeed - 24) * 0.45);
+          const speedExtraFov = Math.max(0, (state.airspeed - 14) * 0.36);
           const boostExtraFov = state.boostTimer > 0 ? 9.0 : 0;
-          const targetFov = 68 + speedExtraFov + boostExtraFov;
+          const targetFov = 66 + speedExtraFov + boostExtraFov;
           camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 9.0, dt);
           camera.updateProjectionMatrix();
         } else {
+          const onRunwayCam = state.flightState !== 'airborne';
           const distBack =
             preset === 'close'
               ? 6.6
               : preset === 'vista'
               ? 14.5
-              : 9.6 + (state.airspeed - 24) * 0.08;
-          const heightUp = preset === 'close' ? 1.85 : preset === 'vista' ? 4.8 : 2.8;
+              : 9.6 + Math.max(-0.4, (state.airspeed - 20) * 0.08);
+          const heightUp =
+            preset === 'close'
+              ? onRunwayCam
+                ? 1.55
+                : 1.85
+              : preset === 'vista'
+              ? 4.6
+              : onRunwayCam
+              ? 2.25
+              : 2.8;
 
           const camFollowQuat = _dummyQuat.setFromEuler(
             _dummyEuler.set(state.pitch * 0.48, state.yaw, 0, 'YXZ')
@@ -1571,9 +1928,19 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
             dt
           );
 
-          if (state.cameraShake > 0.001) {
-            camera.position.x += (Math.random() - 0.5) * state.cameraShake * 0.7;
-            camera.position.y += (Math.random() - 0.5) * state.cameraShake * 0.7;
+          // Tactile runway rolling micro-rumble during takeoff acceleration (vanishes cleanly on liftoff)
+          const runwayRumble =
+            onRunwayCam && state.airspeed > 3.5
+              ? Math.min(1, (state.airspeed - 3.5) / 22) * 0.065
+              : 0;
+
+          if (state.cameraShake > 0.001 || runwayRumble > 0) {
+            camera.position.x +=
+              (Math.random() - 0.5) * state.cameraShake * 0.7 +
+              Math.cos(elapsed * 37) * runwayRumble * 0.45;
+            camera.position.y +=
+              (Math.random() - 0.5) * state.cameraShake * 0.7 +
+              Math.sin(elapsed * 46) * runwayRumble;
             state.cameraShake = THREE.MathUtils.damp(state.cameraShake, 0, 10, dt);
           }
 
@@ -1586,9 +1953,9 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           camera.up.lerp(_up, 1 - Math.exp(-10 * dt));
           camera.lookAt(_lookAtTarget);
 
-          const speedExtraFov = Math.max(0, (state.airspeed - 25) * 0.38);
+          const speedExtraFov = Math.max(0, (state.airspeed - 14) * 0.34);
           const boostExtraFov = state.boostTimer > 0 ? 7.5 : 0;
-          const targetFov = (preset === 'vista' ? 63 : 56) + speedExtraFov + boostExtraFov;
+          const targetFov = (preset === 'vista' ? 62 : 54) + speedExtraFov + boostExtraFov;
           camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 7.5, dt);
           camera.updateProjectionMatrix();
         }
@@ -1602,7 +1969,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         );
         sunDisc.lookAt(camera.position);
 
-        audioEngine.updateWind(state.airspeed, state.inThermal, true);
+        audioEngine.updateWind(state.airspeed, state.inThermal, state.airspeed >= 2);
 
         // Compute relative bearing and distance to next uncollected ring
         const activeRing = ringObjects[state.nextTargetRingIdx];
@@ -1618,6 +1985,19 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           );
         }
 
+        // Compute bearing and distance back to the Home Origami Runway
+        _toRunway.set(
+          RUNWAY_SPEC.centerX - state.pos.x,
+          RUNWAY_SURFACE_Y - state.pos.y,
+          RUNWAY_SPEC.centerZ - state.pos.z
+        );
+        const runwayDistance = Math.round(_toRunway.length());
+        const worldAngleToRunway = Math.atan2(-_toRunway.x, -_toRunway.z);
+        const runwayBearingAngle = Math.atan2(
+          Math.sin(worldAngleToRunway - state.yaw),
+          Math.cos(worldAngleToRunway - state.yaw)
+        );
+
         // Convert plane yaw (0 = North/-Z, +yaw = West/-X, -yaw = East/+X) to standard 0..359 compass heading
         const rawHeading = ((-state.yaw * 180) / Math.PI) % 360;
         const headingDeg = Math.round((rawHeading + 360) % 360) % 360;
@@ -1626,10 +2006,12 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         state.hudSyncAccumulator += dt;
         if (state.hudSyncAccumulator >= 0.065) {
           state.hudSyncAccumulator = 0;
-          const liftRatioHud = THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35);
-          const naturalSinkHud = -1.05 / liftRatioHud;
           const vSpeed =
-            Math.sin(state.pitch) * state.airspeed + state.verticalLift + naturalSinkHud;
+            state.flightState === 'airborne'
+              ? Math.sin(state.pitch) * state.airspeed +
+                state.verticalLift -
+                1.05 / THREE.MathUtils.clamp((state.airspeed - 9) / 20, 0.55, 1.35)
+              : 0;
 
           // Compute live partner radar/compass data if connected via WebRTC P2P
           const remote = remotePeerRef.current;
@@ -1702,10 +2084,14 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
               r: t.spec.radius,
             })),
             partner: partnerHud,
+            flightState: state.flightState,
+            runwayDistance,
+            runwayBearingAngle,
+            landingsCount: state.landingsCount,
           });
         }
       } else {
-        audioEngine.updateWind(20, false, false);
+        audioEngine.updateWind(0, false, false);
       }
 
       // 12. Pure WebRTC P2P Partner Glider Sync (20Hz outbound + 60fps smooth remote rendering)
@@ -1810,9 +2196,20 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
         _partnerRight.set(1, 0, 0).applyQuaternion(_quat);
         _partnerLeftTip.copy(partnerRig.leftWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
         _partnerRightTip.copy(partnerRig.rightWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
-        const partnerTrailWidth = remote.boostActive ? 0.24 : 0.14;
-        partnerLeftTrail.updateTrail(_partnerLeftTip, _partnerRight, partnerTrailWidth);
-        partnerRightTrail.updateTrail(_partnerRightTip, _partnerRight, partnerTrailWidth);
+        if (remote.airspeed >= 6) {
+          if (!partnerLeftTrail.mesh.visible) {
+            partnerLeftTrail.resetTrail(_partnerLeftTip);
+            partnerRightTrail.resetTrail(_partnerRightTip);
+            partnerLeftTrail.mesh.visible = true;
+            partnerRightTrail.mesh.visible = true;
+          }
+          const partnerTrailWidth = remote.boostActive ? 0.24 : 0.14;
+          partnerLeftTrail.updateTrail(_partnerLeftTip, _partnerRight, partnerTrailWidth);
+          partnerRightTrail.updateTrail(_partnerRightTip, _partnerRight, partnerTrailWidth);
+        } else if (partnerLeftTrail.mesh.visible) {
+          partnerLeftTrail.mesh.visible = false;
+          partnerRightTrail.mesh.visible = false;
+        }
 
         // 60fps 3D-to-2D screen projection for the partner's floating sky callsign marker
         const markerEl = partnerMarkerRef.current;

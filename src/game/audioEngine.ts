@@ -313,6 +313,80 @@ class OrigamiAudioEngine {
       osc.stop(now + 0.65 + i * 0.06);
     });
   }
+
+  /**
+   * Soft paper-on-cardstock slide and gentle chime when touching down smoothly on the runway.
+   */
+  public playTouchdown(): void {
+    if (this.isMuted) return;
+    this.init();
+    if (!this.ctx || !this.noiseBuffer) return;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    // Soft paper slide swoosh
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(620, now);
+    filter.frequency.exponentialRampToValueAtTime(240, now + 0.34);
+    filter.Q.value = 1.9;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.2, now + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now, Math.random() * 1.5, 0.4);
+
+    // Warm two-note landing confirmation chord
+    [440, 554.37].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.07);
+      g.gain.setValueAtTime(0.001, now + idx * 0.07);
+      g.gain.linearRampToValueAtTime(0.11, now + idx * 0.07 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + idx * 0.07 + 0.45);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + idx * 0.07);
+      osc.stop(now + idx * 0.07 + 0.48);
+    });
+  }
+
+  /**
+   * Crisp upward breeze tone when lifting off the origami runway.
+   */
+  public playTakeoff(): void {
+    if (this.isMuted) return;
+    this.init();
+    if (!this.ctx) return;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const notes = [392.0, 523.25, 659.25];
+
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.065);
+      g.gain.setValueAtTime(0.001, now + idx * 0.065);
+      g.gain.linearRampToValueAtTime(0.09, now + idx * 0.065 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + idx * 0.065 + 0.38);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + idx * 0.065);
+      osc.stop(now + idx * 0.065 + 0.4);
+    });
+  }
 }
 
 export const audioEngine = new OrigamiAudioEngine();

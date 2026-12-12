@@ -34,7 +34,33 @@ export interface CloudSpec {
   speed: number;
 }
 
-export const INITIAL_PLANE_POS: [number, number, number] = [0, 34, 95];
+export interface RunwaySpec {
+  centerX: number;
+  deckY: number;
+  centerZ: number;
+  width: number;
+  length: number;
+  startZ: number;
+  hostBayX: number;
+  guestBayX: number;
+}
+
+export const RUNWAY_SPEC: RunwaySpec = {
+  centerX: 0,
+  deckY: 32,
+  centerZ: 118,
+  width: 20,
+  length: 112,
+  startZ: 164,
+  hostBayX: -3.6,
+  guestBayX: 3.6,
+};
+
+export const INITIAL_PLANE_POS: [number, number, number] = [
+  RUNWAY_SPEC.centerX,
+  RUNWAY_SPEC.deckY + 0.62,
+  RUNWAY_SPEC.startZ,
+];
 
 // Large Invisible Playable Region Boundaries
 export const PLAYABLE_SOFT_TURN_RADIUS = 330;
@@ -190,7 +216,7 @@ export const ISLAND_SPECS: IslandSpec[] = [
   },
   {
     id: 13,
-    position: [2, 16, 128],
+    position: [-46, 18, 162],
     radius: 16,
     height: 22,
     topColor: '#7CAE80',
@@ -216,8 +242,8 @@ export const ISLAND_SPECS: IslandSpec[] = [
 
 // Raw ring waypoints forming an exhilarating aerial grand circuit around the islands
 const RING_WAYPOINTS: Array<{ pos: [number, number, number]; type: 'coral' | 'gold' }> = [
-  { pos: [0, 32, 62], type: 'coral' },
-  { pos: [-5, 29, 28], type: 'gold' },
+  { pos: [0, 39, 34], type: 'coral' },
+  { pos: [-5, 31, 18], type: 'gold' },
   { pos: [4, 33, -8], type: 'coral' },
   { pos: [-8, 35, -45], type: 'gold' },
   { pos: [26, 28, -56], type: 'coral' },

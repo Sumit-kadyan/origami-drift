@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createPaperMaterial, PaperTextureSet } from './paperTexture';
-import { CloudSpec, IslandSpec, RingSpec, ThermalSpec } from './worldData';
+import { CloudSpec, IslandSpec, RingSpec, RunwaySpec, ThermalSpec } from './worldData';
 
 export interface OrigamiPlaneRig {
   group: THREE.Group;
@@ -785,3 +785,363 @@ export function createOrigamiCloud(
 
   return group;
 }
+
+export interface OrigamiRunwayObject {
+  group: THREE.Group;
+  windsockGroup: THREE.Group;
+  radarDishGroup: THREE.Group;
+}
+
+/**
+ * Builds the handcrafted Origami Floating Sky Runway Island (permanent home base for takeoff & landing).
+ * Local Y = 0 is the exact top surface of the runway deck.
+ */
+export function createOrigamiRunway(
+  spec: RunwaySpec,
+  textures: PaperTextureSet
+): OrigamiRunwayObject {
+  const group = new THREE.Group();
+  group.position.set(spec.centerX, spec.deckY, spec.centerZ);
+
+  const rand = seededRandom(8842);
+  const w = spec.width;
+  const l = spec.length;
+
+  // 1. Grassy Meadow Apron Shoulder Plateau (wider & slightly longer than the tarmac)
+  const apronW = w + 16;
+  const apronL = l + 10;
+  const apronMat = createPaperMaterial(textures, {
+    color: '#7BAE7F',
+    roughness: 0.88,
+    metalness: 0.02,
+  });
+  const apronGeo = new THREE.BoxGeometry(apronW, 2.2, apronL, 3, 1, 5);
+  apronGeo.translate(0, -1.12, 0);
+  const apronMesh = new THREE.Mesh(apronGeo, apronMat);
+  apronMesh.receiveShadow = true;
+  apronMesh.castShadow = true;
+  group.add(apronMesh);
+
+  // 2. Sandstone Strata Trim Layer beneath the apron
+  const trimMat = createPaperMaterial(textures, {
+    color: '#EFE2CC',
+    roughness: 0.78,
+    metalness: 0.04,
+  });
+  const trimGeo = new THREE.CylinderGeometry(1, 0.86, 3.4, 8, 1);
+  trimGeo.scale(apronW * 0.56, 1, apronL * 0.54);
+  trimGeo.translate(0, -3.7, 0);
+  facetDisplaceGeometry(trimGeo, rand, 1.4, 0.45, -2.0);
+  const trimMesh = new THREE.Mesh(trimGeo, trimMat);
+  trimMesh.receiveShadow = true;
+  group.add(trimMesh);
+
+  // 3. Craggy Inverted Origami Cliff Underbelly
+  const cliffMat = createPaperMaterial(textures, {
+    color: '#C19572',
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+  const underGeo = new THREE.ConeGeometry(1, 18, 8, 3);
+  underGeo.rotateX(Math.PI);
+  underGeo.scale(apronW * 0.48, 1, apronL * 0.46);
+  underGeo.translate(0, -14.1, 0);
+  facetDisplaceGeometry(underGeo, rand, 2.2, 1.1, -5.1);
+  const underMesh = new THREE.Mesh(underGeo, cliffMat);
+  underMesh.receiveShadow = true;
+  group.add(underMesh);
+
+  // 4. Cardstock Runway Deck Surface (Local top sits cleanly at Y = 0.0)
+  const deckMat = createPaperMaterial(textures, {
+    color: '#5B534D',
+    roughness: 0.9,
+    metalness: 0.04,
+  });
+  const deckGeo = new THREE.BoxGeometry(w, 0.24, l);
+  deckGeo.translate(0, -0.12, 0);
+  const deckMesh = new THREE.Mesh(deckGeo, deckMat);
+  deckMesh.receiveShadow = true;
+  group.add(deckMesh);
+
+  const deckEdges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(deckGeo, 15),
+    new THREE.LineBasicMaterial({
+      color: '#FAF6F0',
+      transparent: true,
+      opacity: 0.32,
+    })
+  );
+  group.add(deckEdges);
+
+  // 5. Crisp Paper Runway Markings (Threshold Piano Keys, Centerline Dashes, Aiming Bars & Parking Bays)
+  const paintCreamMat = createPaperMaterial(textures, {
+    color: '#FAF6F0',
+    roughness: 0.72,
+    metalness: 0.02,
+    polygonOffset: true,
+  });
+  const paintGoldMat = createPaperMaterial(textures, {
+    color: '#F4B942',
+    roughness: 0.65,
+    metalness: 0.06,
+    polygonOffset: true,
+  });
+  const paintCoralMat = createPaperMaterial(textures, {
+    color: '#FF6B4A',
+    roughness: 0.65,
+    metalness: 0.06,
+    polygonOffset: true,
+  });
+
+  const markingY = 0.035;
+
+  // Side edge solid strips
+  const sideStripGeo = new THREE.PlaneGeometry(0.45, l - 2.4);
+  sideStripGeo.rotateX(-Math.PI / 2);
+  [-w / 2 + 0.85, w / 2 - 0.85].forEach((sx) => {
+    const strip = new THREE.Mesh(sideStripGeo, paintCreamMat);
+    strip.position.set(sx, markingY, 0);
+    group.add(strip);
+  });
+
+  // Threshold piano-key bars at South (arrival/start) & North (takeoff end)
+  const keyGeo = new THREE.PlaneGeometry(1.1, 4.2);
+  keyGeo.rotateX(-Math.PI / 2);
+  [-l / 2 + 3.4, l / 2 - 3.4].forEach((tz) => {
+    [-6.2, -3.8, -1.4, 1.4, 3.8, 6.2].forEach((kx) => {
+      const key = new THREE.Mesh(keyGeo, paintCreamMat);
+      key.position.set(kx, markingY, tz);
+      group.add(key);
+    });
+  });
+
+  // Dashed centerline stripes
+  const dashGeo = new THREE.PlaneGeometry(0.52, 3.4);
+  dashGeo.rotateX(-Math.PI / 2);
+  for (let z = -l / 2 + 9.2; z <= l / 2 - 9.2; z += 6.2) {
+    const dash = new THREE.Mesh(dashGeo, paintCreamMat);
+    dash.position.set(0, markingY, z);
+    group.add(dash);
+  }
+
+  // Aiming-point touchdown & rotation zone bars (helps line up smooth landings & judge takeoff roll)
+  const aimGeo = new THREE.PlaneGeometry(2.1, 4.6);
+  aimGeo.rotateX(-Math.PI / 2);
+  [-l * 0.28, 0, l * 0.28].forEach((az) => {
+    [-5.2, 5.2].forEach((ax) => {
+      const aim = new THREE.Mesh(aimGeo, paintGoldMat);
+      aim.position.set(ax, markingY + 0.005, az);
+      group.add(aim);
+    });
+  });
+
+  // Starting Pad / Twin Co-op Parking Bays near south startZ
+  const localStartZ = spec.startZ - spec.centerZ;
+  const bayBarH = new THREE.PlaneGeometry(4.2, 0.34);
+  bayBarH.rotateX(-Math.PI / 2);
+  const bayBarV = new THREE.PlaneGeometry(0.34, 4.6);
+  bayBarV.rotateX(-Math.PI / 2);
+  [
+    { x: spec.hostBayX, mat: paintCoralMat },
+    { x: spec.guestBayX, mat: paintGoldMat },
+  ].forEach((bay) => {
+    const front = new THREE.Mesh(bayBarH, bay.mat);
+    front.position.set(bay.x, markingY + 0.008, localStartZ - 2.3);
+    group.add(front);
+
+    const left = new THREE.Mesh(bayBarV, bay.mat);
+    left.position.set(bay.x - 2.1, markingY + 0.008, localStartZ);
+    group.add(left);
+
+    const right = new THREE.Mesh(bayBarV, bay.mat);
+    right.position.set(bay.x + 2.1, markingY + 0.008, localStartZ);
+    group.add(right);
+  });
+
+  // 6. Glowing Origami Runway Edge Lanterns (dynamically spaced along full runway length)
+  const postGeo = new THREE.CylinderGeometry(0.14, 0.22, 0.9, 5);
+  postGeo.translate(0, 0.45, 0);
+  const postMat = createPaperMaterial(textures, {
+    color: '#D6CFC4',
+    roughness: 0.85,
+  });
+  const lanternGeo = new THREE.OctahedronGeometry(0.36, 0);
+  const amberLanternMat = createPaperMaterial(textures, {
+    color: '#F4B942',
+    emissive: '#F4B942',
+    emissiveIntensity: 0.65,
+    roughness: 0.4,
+  });
+  const greenLanternMat = createPaperMaterial(textures, {
+    color: '#4DA674',
+    emissive: '#3D8F62',
+    emissiveIntensity: 0.75,
+    roughness: 0.4,
+  });
+  const coralLanternMat = createPaperMaterial(textures, {
+    color: '#FF6B4A',
+    emissive: '#E54F2E',
+    emissiveIntensity: 0.75,
+    roughness: 0.4,
+  });
+
+  const endZ = l / 2 - 1.2;
+  const lanternSteps = 12;
+  for (let i = 0; i <= lanternSteps; i++) {
+    const bz = -endZ + (i / lanternSteps) * (endZ * 2);
+    const capMat =
+      i === lanternSteps ? greenLanternMat : i === 0 ? coralLanternMat : amberLanternMat;
+    for (const side of [-1, 1]) {
+      const bx = side * (w / 2 + 1.05);
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(bx, 0, bz);
+      group.add(post);
+
+      const cap = new THREE.Mesh(lanternGeo, capMat);
+      cap.position.set(bx, 1.05, bz);
+      group.add(cap);
+    }
+  }
+
+  // 7. Handcrafted Origami Control Tower (Right Grass Apron — clear of wingtips)
+  const towerGroup = new THREE.Group();
+  towerGroup.position.set(w / 2 + 5.2, 0, localStartZ - 26);
+
+  const towerBaseGeo = new THREE.CylinderGeometry(1.7, 2.5, 5.4, 6);
+  towerBaseGeo.translate(0, 2.7, 0);
+  const towerPaperMat = createPaperMaterial(textures, {
+    color: '#FAF6F0',
+    roughness: 0.82,
+    metalness: 0.03,
+  });
+  const towerBase = new THREE.Mesh(towerBaseGeo, towerPaperMat);
+  towerBase.castShadow = true;
+  towerBase.receiveShadow = true;
+  towerGroup.add(towerBase);
+
+  const cabDeckGeo = new THREE.CylinderGeometry(2.8, 2.0, 0.75, 6);
+  cabDeckGeo.translate(0, 5.75, 0);
+  const cabDeck = new THREE.Mesh(cabDeckGeo, trimMat);
+  cabDeck.castShadow = true;
+  towerGroup.add(cabDeck);
+
+  const cabGlassGeo = new THREE.CylinderGeometry(2.55, 2.25, 1.9, 6);
+  cabGlassGeo.translate(0, 7.05, 0);
+  const cabGlassMat = new THREE.MeshStandardMaterial({
+    color: '#34526A',
+    emissive: '#1D3345',
+    emissiveIntensity: 0.3,
+    roughness: 0.25,
+    metalness: 0.25,
+    flatShading: true,
+  });
+  const cabGlass = new THREE.Mesh(cabGlassGeo, cabGlassMat);
+  towerGroup.add(cabGlass);
+
+  const towerRoofGeo = new THREE.ConeGeometry(3.25, 1.9, 6);
+  towerRoofGeo.translate(0, 8.95, 0);
+  const towerRoofMat = createPaperMaterial(textures, {
+    color: '#FF6B4A',
+    roughness: 0.68,
+    metalness: 0.05,
+  });
+  const towerRoof = new THREE.Mesh(towerRoofGeo, towerRoofMat);
+  towerRoof.castShadow = true;
+  towerGroup.add(towerRoof);
+
+  // Rotating Origami Radar Dish atop the Control Tower
+  const radarDishGroup = new THREE.Group();
+  radarDishGroup.position.set(0, 10.15, 0);
+  const dishStem = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.12, 0.16, 0.7, 5),
+    postMat
+  );
+  radarDishGroup.add(dishStem);
+  const dishPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(1.75, 0.55, 0.18),
+    paintGoldMat
+  );
+  dishPanel.position.set(0, 0.32, 0);
+  radarDishGroup.add(dishPanel);
+  towerGroup.add(radarDishGroup);
+
+  group.add(towerGroup);
+
+  // 8. Animated Origami Windsock (Left Grass Apron near midpoint)
+  const windsockPole = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.12, 0.18, 4.8, 5),
+    postMat
+  );
+  windsockPole.position.set(-w / 2 - 4.2, 2.4, -10);
+  group.add(windsockPole);
+
+  const windsockGroup = new THREE.Group();
+  windsockGroup.position.set(-w / 2 - 4.2, 4.75, -10);
+  const sockSeg1 = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.28, 0.44, 1.35, 6, 1, true),
+    towerRoofMat
+  );
+  sockSeg1.rotation.z = Math.PI / 2;
+  sockSeg1.position.x = 0.72;
+  windsockGroup.add(sockSeg1);
+
+  const sockSeg2 = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.28, 1.15, 6, 1, true),
+    towerPaperMat
+  );
+  sockSeg2.rotation.z = Math.PI / 2;
+  sockSeg2.position.x = 1.95;
+  windsockGroup.add(sockSeg2);
+
+  const sockSeg3 = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.1, 0.18, 0.85, 6, 1, true),
+    towerRoofMat
+  );
+  sockSeg3.rotation.z = Math.PI / 2;
+  sockSeg3.position.x = 2.95;
+  windsockGroup.add(sockSeg3);
+  group.add(windsockGroup);
+
+  // 9. Origami Pine Trees & Rocks Framing the Runway Apron Length
+  const treeCoords: Array<[number, number, number]> = [
+    [-w / 2 - 5.2, l * 0.41, 0.95],
+    [-w / 2 - 5.0, l * 0.12, 0.85],
+    [-w / 2 - 4.8, -l * 0.36, 1.05],
+    [w / 2 + 5.2, -l * 0.34, 0.92],
+    [w / 2 + 5.4, -l * 0.04, 0.88],
+    [w / 2 + 5.5, l * 0.42, 0.85],
+  ];
+  for (const [tx, tz, sc] of treeCoords) {
+    const tree = createOrigamiPineTree(textures, rand, sc);
+    tree.position.set(tx, -0.02, tz);
+    group.add(tree);
+  }
+
+  const rockCoords: Array<[number, number, number]> = [
+    [-w / 2 - 4.5, l * 0.24, 0.85],
+    [-w / 2 - 4.8, -l * 0.22, 0.78],
+    [w / 2 + 4.8, -l * 0.18, 0.82],
+  ];
+  for (const [rx, rz, sc] of rockCoords) {
+    const rock = createPaperRockCluster(textures, rand, sc);
+    rock.position.set(rx, -0.02, rz);
+    group.add(rock);
+  }
+
+  // Freeze static matrices on runway children (keep windsockGroup & radarDishGroup dynamic!)
+  group.updateMatrixWorld(true);
+  group.traverse((child) => {
+    if (
+      child !== group &&
+      child !== windsockGroup &&
+      child !== radarDishGroup &&
+      child.parent !== windsockGroup &&
+      child.parent !== radarDishGroup
+    ) {
+      child.matrixAutoUpdate = false;
+    }
+  });
+
+  return { group, windsockGroup, radarDishGroup };
+}
+

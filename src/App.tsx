@@ -15,6 +15,8 @@ import {
   Map as MapIcon,
   Minus,
   Pause,
+  PlaneLanding,
+  PlaneTakeoff,
   Play,
   Plus,
   RotateCcw,
@@ -47,6 +49,7 @@ import {
   PLAYABLE_MAX_ALTITUDE,
   PLAYABLE_MIN_ALTITUDE,
   RING_SPECS,
+  RUNWAY_SPEC,
   THERMAL_SPECS,
 } from './game/worldData';
 
@@ -60,21 +63,21 @@ const INITIAL_TELEMETRY: HudTelemetry = {
   ringsCollected: 0,
   totalRings: RING_SPECS.length,
   timeRemaining: 95,
-  airspeed: 26,
-  throttle: 45,
-  altitude: 34,
+  airspeed: 0,
+  throttle: 0,
+  altitude: Math.round(RUNWAY_SPEC.deckY + 0.62),
   verticalSpeed: 0,
-  pitchDeg: -2,
+  pitchDeg: 2,
   rollDeg: 0,
   boostCooldown: 0,
   boostActive: false,
   inThermal: false,
   lastEventText: '',
   nextRingAngle: 0,
-  nextRingDistance: 35,
+  nextRingDistance: 73,
   headingDeg: 0,
   planeX: 0,
-  planeZ: 95,
+  planeZ: RUNWAY_SPEC.startZ,
   planeYaw: 0,
   mapIslands: ISLAND_SPECS.map((isl) => ({
     x: isl.position[0],
@@ -93,6 +96,10 @@ const INITIAL_TELEMETRY: HudTelemetry = {
     r: t.radius,
   })),
   partner: null,
+  flightState: 'parked',
+  runwayDistance: Math.round(Math.abs(RUNWAY_SPEC.startZ - RUNWAY_SPEC.centerZ)),
+  runwayBearingAngle: 0,
+  landingsCount: 0,
 };
 
 const CAMERA_ORDER: CameraPreset[] = ['chase', 'firstPerson', 'close', 'vista'];
@@ -139,6 +146,8 @@ export default function App() {
   const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
   const [showMultiplayerModal, setShowMultiplayerModal] = useState<boolean>(false);
   const [regroupSignal, setRegroupSignal] = useState<number>(0);
+  const [takeoffSignal, setTakeoffSignal] = useState<number>(0);
+  const [returnRunwaySignal, setReturnRunwaySignal] = useState<number>(0);
   const [callsign, setCallsign] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(CALLSIGN_STORAGE_KEY);
@@ -163,7 +172,7 @@ export default function App() {
     boostRequested: false,
     throttleRate: 0,
   });
-  const throttleRef = useRef<number>(0.45);
+  const throttleRef = useRef<number>(0);
   const remotePeerRef = useRef<RemotePeerState>(createInitialRemotePeerState());
   const partnerMarkerRef = useRef<HTMLDivElement | null>(null);
   const p2pManagerRef = useRef<OrigamiP2PManager | null>(null);
@@ -211,10 +220,23 @@ export default function App() {
   const handleStartFlight = useCallback(() => {
     audioEngine.init();
     setIsNewHighScore(false);
-    throttleRef.current = 0.45;
+    throttleRef.current = 0;
     touchInputRef.current.throttleRate = 0;
     setTelemetry(INITIAL_TELEMETRY);
     setRunId((prev) => prev + 1);
+    setPhase('playing');
+  }, []);
+
+  const handleTakeoff = useCallback(() => {
+    audioEngine.init();
+    setTakeoffSignal((prev) => prev + 1);
+  }, []);
+
+  const handleReturnToRunway = useCallback(() => {
+    audioEngine.init();
+    throttleRef.current = 0;
+    touchInputRef.current.throttleRate = 0;
+    setReturnRunwaySignal((prev) => prev + 1);
     setPhase('playing');
   }, []);
 
@@ -262,7 +284,7 @@ export default function App() {
     if (phaseStateRef.current !== 'playing') {
       setMode('zen');
       setIsNewHighScore(false);
-      throttleRef.current = 0.45;
+      throttleRef.current = 0;
       touchInputRef.current.throttleRate = 0;
       setTelemetry(INITIAL_TELEMETRY);
       setRunId((prev) => prev + 1);
@@ -352,11 +374,11 @@ export default function App() {
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
-  // Normalized airspeed percentage (11.5..64 knots)
-  const airspeedPct = Math.max(
-    6,
-    Math.min(100, Math.round(((telemetry.airspeed - 11.5) / 52.5) * 100))
-  );
+  // Normalized airspeed percentage (0..64 knots, supports parked 0 kts on runway)
+  const airspeedPct =
+    telemetry.airspeed <= 0
+      ? 0
+      : Math.max(4, Math.min(100, Math.round((telemetry.airspeed / 64) * 100)));
 
   // Normalized altitude percentage (4.5m .. 140m)
   const altitudePct = Math.max(
@@ -375,11 +397,19 @@ export default function App() {
   const cardinalDir = getCardinalLabel(telemetry.headingDeg);
   const paddedHeading = String(telemetry.headingDeg).padStart(3, '0');
   const boostReady = telemetry.boostCooldown <= 0.01;
+  const isOnRunway = telemetry.flightState !== 'airborne';
+  const vrReady = isOnRunway && telemetry.airspeed >= 19;
+  const vrProgressPct = Math.min(100, Math.round((telemetry.airspeed / 19) * 100));
+  const climbKeyLabel = invertPitch ? 'W / ↑' : 'S / ↓';
 
-  // Relative bearing in degrees (-75..+75 clamped) for the Next-Ring & Partner markers on the compass tape
+  // Relative bearing in degrees (-75..+75 clamped) for Next-Ring, Runway & Partner markers on compass tape
   const nextRingRelDeg = Math.max(
     -75,
     Math.min(75, Math.round((-telemetry.nextRingAngle * 180) / Math.PI))
+  );
+  const runwayRelDeg = Math.max(
+    -75,
+    Math.min(75, Math.round((-telemetry.runwayBearingAngle * 180) / Math.PI))
   );
   const partnerRelDeg = telemetry.partner
     ? Math.max(
@@ -403,6 +433,8 @@ export default function App() {
         invertPitch={invertPitch}
         runId={runId}
         regroupSignal={regroupSignal}
+        takeoffSignal={takeoffSignal}
+        returnRunwaySignal={returnRunwaySignal}
         p2pRole={p2pSnapshot.role}
         touchInputRef={touchInputRef}
         throttleRef={throttleRef}
@@ -562,9 +594,9 @@ export default function App() {
                 </h1>
 
                 <p className="text-sm sm:text-base text-[#4e3e32] leading-relaxed mb-5 sm:mb-6">
-                  Pilot a folded cardstock glider across an endless golden-hour sky.
-                  Islands, rings, and thermal updrafts stream seamlessly ahead in any
-                  compass direction you fly.
+                  Start parked on the floating Origami Sky Runway, roll out for takeoff,
+                  soar across an endless golden-hour archipelago, and circle back to touch
+                  down smoothly anytime.
                 </p>
 
                 {/* Flight Mode Selector */}
@@ -619,16 +651,16 @@ export default function App() {
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#5c493a]">Flutter Boost</span>
+                    <span className="text-[#5c493a]">Take Off / Boost</span>
                     <span className="font-mono-num font-semibold text-[#2c221e]">Space</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#5c493a]">Runway Brake</span>
+                    <span className="font-mono-num font-semibold text-[#2c221e]">B / Q</span>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-[#5c493a]">Camera / Map</span>
                     <span className="font-mono-num font-semibold text-[#2c221e]">C / M</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#5c493a]">Pause / Hide HUD</span>
-                    <span className="font-mono-num font-semibold text-[#2c221e]">Esc / H</span>
                   </div>
                 </div>
 
@@ -665,7 +697,7 @@ export default function App() {
 
             {/* Bottom Flat Control Hint Line */}
             <div className="text-xs font-medium text-[#4e3e32] paper-surface self-start rounded-lg px-3.5 py-1.5">
-              Press Enter or Space to launch · W/S Pitch · A/D Bank · E/Q Speed · Space Boost · C Cam · M Map · Esc Pause
+              Enter to board runway · E / Space to accelerate to 19 kts · {climbKeyLabel} to Climb &amp; Take Off · B Brake &amp; Land · C Cam · M Map
             </div>
           </div>
         </div>
@@ -782,7 +814,15 @@ export default function App() {
                     <span className="font-mono-num text-[#5c493a]">{paddedHeading}°</span>
                   </div>
                   <div className="flex items-center gap-1.5 text-[#5c493a]">
-                    {telemetry.partner ? (
+                    {isOnRunway ? (
+                      <span className="font-semibold text-[#3D7A5A] whitespace-nowrap">
+                        {telemetry.flightState === 'taxiing'
+                          ? 'Runway Taxi'
+                          : telemetry.flightState === 'landed'
+                          ? 'Landed · RWY'
+                          : 'Parked · RWY'}
+                      </span>
+                    ) : telemetry.partner ? (
                       <>
                         <span className="text-[#2E8BC0] font-semibold">
                           {telemetry.partner.name}
@@ -839,6 +879,17 @@ export default function App() {
                     className="absolute top-0.5 w-2.5 h-2.5 rotate-45 bg-[#FF6B4A] border border-[#FAF6F0] shadow-2xs transition-transform duration-75"
                     title="Target Ring Bearing"
                   />
+
+                  {/* Home Runway Bearing Marker on Compass Tape (when airborne away from runway) */}
+                  {!isOnRunway && telemetry.runwayDistance > 32 && (
+                    <div
+                      style={{
+                        transform: `translateX(${runwayRelDeg * 1.38}px)`,
+                      }}
+                      className="absolute bottom-0.5 w-2.5 h-2 rounded-[2px] bg-[#3D7A5A] border border-[#FAF6F0] shadow-2xs transition-transform duration-75"
+                      title={`Home Runway (${telemetry.runwayDistance}m)`}
+                    />
+                  )}
 
                   {/* Live Partner Bearing Marker on Compass Tape (Pure WebRTC P2P) */}
                   {telemetry.partner && (
@@ -1041,6 +1092,74 @@ export default function App() {
                           );
                         })}
 
+                        {/* Home Sky Runway Strip (or Edge Bearing Pin when far away) */}
+                        {(() => {
+                          const dx = (RUNWAY_SPEC.centerX - telemetry.planeX) * radarScale;
+                          const dz = (RUNWAY_SPEC.centerZ - telemetry.planeZ) * radarScale;
+                          const distSq = dx * dx + dz * dz;
+                          if (distSq <= 82 * 82) {
+                            const rwyW = Math.max(7.5, RUNWAY_SPEC.width * radarScale);
+                            const rwyL = Math.max(18, RUNWAY_SPEC.length * radarScale);
+                            return (
+                              <g transform={`translate(${dx}, ${dz})`}>
+                                <rect
+                                  x={-rwyW / 2 - 2.5}
+                                  y={-rwyL / 2 - 2.5}
+                                  width={rwyW + 5}
+                                  height={rwyL + 5}
+                                  rx="3"
+                                  fill="#7BAE7F"
+                                  fillOpacity="0.65"
+                                />
+                                <rect
+                                  x={-rwyW / 2}
+                                  y={-rwyL / 2}
+                                  width={rwyW}
+                                  height={rwyL}
+                                  rx="1.5"
+                                  fill="#5B534D"
+                                  stroke="#3D7A5A"
+                                  strokeWidth="1.4"
+                                />
+                                <line
+                                  x1="0"
+                                  y1={-rwyL / 2 + 2.5}
+                                  x2="0"
+                                  y2={rwyL / 2 - 2.5}
+                                  stroke="#FAF6F0"
+                                  strokeWidth="1.1"
+                                  strokeDasharray="2.5 2"
+                                />
+                              </g>
+                            );
+                          }
+                          const d = Math.sqrt(distSq) || 1;
+                          const rx = (dx / d) * 78;
+                          const rz = (dz / d) * 78;
+                          return (
+                            <g transform={`translate(${rx}, ${rz})`}>
+                              <rect
+                                x="-5"
+                                y="-5"
+                                width="10"
+                                height="10"
+                                rx="2"
+                                fill="#3D7A5A"
+                                stroke="#FAF6F0"
+                                strokeWidth="1.4"
+                              />
+                              <line
+                                x1="0"
+                                y1="-2.8"
+                                x2="0"
+                                y2="2.8"
+                                stroke="#FAF6F0"
+                                strokeWidth="1.2"
+                              />
+                            </g>
+                          );
+                        })()}
+
                         {/* Target Ring Blips */}
                         {telemetry.mapRings.map((ring, idx) => {
                           const dx = (ring.x - telemetry.planeX) * radarScale;
@@ -1169,10 +1288,10 @@ export default function App() {
                     </svg>
                   </div>
 
-                  {/* Coordinate Footer */}
+                  {/* Coordinate & Home Runway Footer */}
                   <div className="w-full flex items-center justify-between px-1 mt-1 text-[10px] font-mono-num text-[#5c493a]">
                     <span>
-                      X:{Math.round(telemetry.planeX)} Z:{Math.round(-telemetry.planeZ)}
+                      RWY {telemetry.runwayDistance}m
                     </span>
                     <span>{cardinalDir}</span>
                   </div>
@@ -1256,6 +1375,69 @@ export default function App() {
 
           {/* Unified Bottom-Center Translucent Flight Control Console */}
           <div className="mx-auto w-full max-w-[1080px] flex flex-col items-center pointer-events-auto">
+            {/* Live Runway Takeoff Roll & V_R Climb Cue Bar (Visible while grounded on runway) */}
+            {isOnRunway && (
+              <div className="mb-2 paper-surface-strong rounded-2xl px-4 py-2 flex flex-wrap items-center justify-center gap-x-3.5 gap-y-1.5 shadow-sm">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#2c221e]">
+                  {telemetry.flightState === 'landed' ? (
+                    <PlaneLanding className="w-4 h-4 text-[#3D7A5A] shrink-0" />
+                  ) : (
+                    <PlaneTakeoff
+                      className={`w-4 h-4 shrink-0 ${
+                        vrReady ? 'text-[#3D7A5A]' : 'text-[#FF6B4A]'
+                      }`}
+                    />
+                  )}
+                  <span className={vrReady ? 'text-[#2D6347] font-bold' : ''}>
+                    {vrReady
+                      ? `V_R Ready (${telemetry.airspeed} kts) — Pull Up (${climbKeyLabel}) to Climb!`
+                      : telemetry.flightState === 'landed'
+                      ? `Touchdown Complete${telemetry.landingsCount > 1 ? ` (${telemetry.landingsCount} Landings)` : ''}`
+                      : telemetry.flightState === 'taxiing'
+                      ? 'Takeoff Roll — Building Speed'
+                      : 'Parked on Sky Runway'}
+                  </span>
+                </div>
+
+                {/* Live V_R Rotation Speed Progress Meter */}
+                <div className="flex items-center gap-2">
+                  <div className="w-24 h-2 rounded-full paper-control-well overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-100 rounded-full ${
+                        vrReady ? 'bg-[#3D7A5A]' : 'bg-[#FF6B4A]'
+                      }`}
+                      style={{ width: `${vrProgressPct}%` }}
+                    />
+                  </div>
+                  <span className="text-[11px] font-mono-num font-bold text-[#2c221e] whitespace-nowrap">
+                    {telemetry.airspeed}/19 kts
+                  </span>
+                </div>
+
+                {!vrReady && (
+                  <span className="hidden md:inline text-xs text-[#5c493a]">
+                    Increase speed (E / Shift / Slider), then pull {climbKeyLabel} to climb
+                  </span>
+                )}
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    handleTakeoff();
+                    e.currentTarget.blur();
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl active:scale-95 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer whitespace-nowrap ${
+                    vrReady
+                      ? 'bg-gradient-to-b from-[#458B67] to-[#347152] hover:from-[#3D7E5D] hover:to-[#2C6246]'
+                      : 'bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] hover:from-[#FF6B4A] hover:to-[#DC4E2E]'
+                  }`}
+                >
+                  <PlaneTakeoff className="w-3.5 h-3.5" />
+                  <span>{vrReady ? 'Rotate & Climb' : 'Takeoff Power (Space)'}</span>
+                </button>
+              </div>
+            )}
+
             {/* Collapse / Expand Tab */}
             <button
               type="button"
@@ -1365,23 +1547,47 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Interactive Clickable Flutter Boost Button */}
+                  {/* Interactive Takeoff Power / Rotate (on runway) or Flutter Boost (airborne) Button */}
                   <button
                     type="button"
                     onClick={(e) => {
-                      handleTriggerBoost();
+                      if (isOnRunway) {
+                        handleTakeoff();
+                      } else {
+                        handleTriggerBoost();
+                      }
                       e.currentTarget.blur();
                     }}
-                    disabled={!boostReady}
-                    title="Trigger Paper-Flutter Boost (Shortcut: Spacebar)"
+                    disabled={!isOnRunway && !boostReady}
+                    title={
+                      isOnRunway
+                        ? vrReady
+                          ? `Pull up (${climbKeyLabel}) or click to rotate & climb`
+                          : 'Engage Takeoff Power (Shortcut: Spacebar), then pull up at 19 kts'
+                        : 'Trigger Paper-Flutter Boost (Shortcut: Spacebar)'
+                    }
                     className={`px-3 py-1.5 rounded-xl flex items-center gap-2 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                      boostReady
+                      vrReady
+                        ? 'bg-gradient-to-b from-[#458B67] to-[#347152] text-white shadow-xs active:scale-95'
+                        : isOnRunway || boostReady
                         ? 'bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] text-white shadow-xs active:scale-95'
                         : 'paper-control-well text-[#7b6553] opacity-75'
                     }`}
                   >
-                    <Wind className="w-3.5 h-3.5" />
-                    <span>{boostReady ? 'Boost (Space)' : 'Cooling...'}</span>
+                    {isOnRunway ? (
+                      <PlaneTakeoff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Wind className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isOnRunway
+                        ? vrReady
+                          ? `Climb (${climbKeyLabel})`
+                          : 'Takeoff Power'
+                        : boostReady
+                        ? 'Boost (Space)'
+                        : 'Cooling...'}
+                    </span>
                   </button>
                 </div>
 
@@ -1543,6 +1749,20 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5 mb-6">
+              <button
+                type="button"
+                onClick={handleReturnToRunway}
+                className="w-full py-2.5 px-4 rounded-xl paper-control-btn text-xs font-semibold text-[#2c221e] flex items-center justify-between cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <PlaneLanding className="w-3.5 h-3.5 text-[#3D7A5A]" />
+                  <span>Return to Sky Runway</span>
+                </span>
+                <span className="font-mono-num text-[#3D7A5A]">
+                  {telemetry.runwayDistance}m away
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowMultiplayerModal(true)}
