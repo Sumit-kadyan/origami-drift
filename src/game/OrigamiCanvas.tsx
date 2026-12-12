@@ -12,6 +12,7 @@ import {
   TargetRingObject,
   ThermalColumnObject,
 } from './origamiGeometry';
+import type { LocalFlightPacket, P2PRole, RemotePeerState } from './p2pMultiplayer';
 import { getPaperTextures } from './paperTexture';
 import {
   CLOUD_SPECS,
@@ -48,6 +49,19 @@ export interface MapThermalBlip {
   r: number;
 }
 
+export interface PartnerHudData {
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  airspeed: number;
+  altitude: number;
+  score: number;
+  distance: number;
+  bearingAngle: number; // relative bearing in radians for compass indicator
+}
+
 export interface HudTelemetry {
   score: number;
   combo: number;
@@ -74,6 +88,7 @@ export interface HudTelemetry {
   mapIslands: MapIslandBlip[];
   mapRings: MapRingBlip[];
   mapThermals: MapThermalBlip[];
+  partner: PartnerHudData | null;
 }
 
 export interface TouchControlInput {
@@ -90,8 +105,13 @@ interface OrigamiCanvasProps {
   paperTheme: PaperThemeId;
   invertPitch: boolean;
   runId: number;
+  regroupSignal: number;
+  p2pRole: P2PRole;
   throttleRef: React.MutableRefObject<number>;
   touchInputRef: React.MutableRefObject<TouchControlInput>;
+  remotePeerRef: React.MutableRefObject<RemotePeerState>;
+  partnerMarkerRef: React.RefObject<HTMLDivElement | null>;
+  onSendPeerState: (packet: LocalFlightPacket) => void;
   onHudUpdate: (telemetry: HudTelemetry) => void;
   onPhaseChange: (nextPhase: GamePhase, reason?: 'victory' | 'timeup') => void;
   onToggleDock: () => void;
@@ -118,6 +138,11 @@ const _dummyMat4 = new THREE.Matrix4();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _quat = new THREE.Quaternion();
 const _shadowAnchor = new THREE.Vector3();
+const _partnerRight = new THREE.Vector3();
+const _partnerLeftTip = new THREE.Vector3();
+const _partnerRightTip = new THREE.Vector3();
+const _partnerProject = new THREE.Vector3();
+const _toPartner = new THREE.Vector3();
 
 const TRAIL_POINTS = 30;
 const CONFETTI_POOL_SIZE = 84;
@@ -232,8 +257,13 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   paperTheme,
   invertPitch,
   runId,
+  regroupSignal,
+  p2pRole,
   throttleRef,
   touchInputRef,
+  remotePeerRef,
+  partnerMarkerRef,
+  onSendPeerState,
   onHudUpdate,
   onPhaseChange,
   onToggleDock,
@@ -244,13 +274,17 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   const phaseRef = useRef<GamePhase>(phase);
   const modeRef = useRef<GameMode>(mode);
   const cameraPresetRef = useRef<CameraPreset>(cameraPreset);
+  const paperThemeRef = useRef<PaperThemeId>(paperTheme);
   const invertPitchRef = useRef<boolean>(invertPitch);
+  const p2pRoleRef = useRef<P2PRole>(p2pRole);
+  const onSendPeerStateRef = useRef(onSendPeerState);
   const onHudUpdateRef = useRef(onHudUpdate);
   const onPhaseChangeRef = useRef(onPhaseChange);
   const onToggleDockRef = useRef(onToggleDock);
   const onCycleCameraRef = useRef(onCycleCamera);
   const planeRigRef = useRef<OrigamiPlaneRig | null>(null);
   const resetFlightFnRef = useRef<(() => void) | null>(null);
+  const regroupFnRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -265,15 +299,24 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
   }, [cameraPreset]);
 
   useEffect(() => {
+    paperThemeRef.current = paperTheme;
+  }, [paperTheme]);
+
+  useEffect(() => {
     invertPitchRef.current = invertPitch;
   }, [invertPitch]);
 
   useEffect(() => {
+    p2pRoleRef.current = p2pRole;
+  }, [p2pRole]);
+
+  useEffect(() => {
+    onSendPeerStateRef.current = onSendPeerState;
     onHudUpdateRef.current = onHudUpdate;
     onPhaseChangeRef.current = onPhaseChange;
     onToggleDockRef.current = onToggleDock;
     onCycleCameraRef.current = onCycleCamera;
-  }, [onHudUpdate, onPhaseChange, onToggleDock, onCycleCamera]);
+  }, [onSendPeerState, onHudUpdate, onPhaseChange, onToggleDock, onCycleCamera]);
 
   useEffect(() => {
     if (!planeRigRef.current) return;
@@ -291,6 +334,12 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       resetFlightFnRef.current();
     }
   }, [runId]);
+
+  useEffect(() => {
+    if (regroupSignal > 0 && regroupFnRef.current) {
+      regroupFnRef.current();
+    }
+  }, [regroupSignal]);
 
   useEffect(() => {
     const mount = canvasMountRef.current;
@@ -421,6 +470,41 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
     const rightTrail = createRibbonTrailMesh('#FFF9F0');
     scene.add(leftTrail.mesh);
     scene.add(rightTrail.mesh);
+
+    // Pre-built Remote Partner Origami Glider + Sky Beacon + Ribbon Trails (Pure WebRTC P2P)
+    const partnerRig = createOrigamiPlane(paperTextures);
+    partnerRig.setPaperTheme('#EEF7FC', '#2E8BC0');
+    partnerRig.group.visible = false;
+    scene.add(partnerRig.group);
+
+    const partnerBeaconGeo = new THREE.OctahedronGeometry(0.62, 0);
+    const partnerBeaconMat = new THREE.MeshStandardMaterial({
+      color: '#38A3D1',
+      emissive: '#2E8BC0',
+      emissiveIntensity: 0.55,
+      roughness: 0.45,
+      flatShading: true,
+    });
+    const partnerBeacon = new THREE.Mesh(partnerBeaconGeo, partnerBeaconMat);
+    partnerBeacon.position.set(0, 2.5, 0);
+    partnerRig.group.add(partnerBeacon);
+
+    const partnerLeftTrail = createRibbonTrailMesh('#6FD0F5');
+    const partnerRightTrail = createRibbonTrailMesh('#6FD0F5');
+    partnerLeftTrail.mesh.visible = false;
+    partnerRightTrail.mesh.visible = false;
+    scene.add(partnerLeftTrail.mesh);
+    scene.add(partnerRightTrail.mesh);
+
+    const partnerVisual = {
+      pos: new THREE.Vector3(INITIAL_PLANE_POS[0] + 10, INITIAL_PLANE_POS[1] + 1, INITIAL_PLANE_POS[2] + 2),
+      pitch: -0.02,
+      yaw: 0,
+      roll: 0,
+      initialized: false,
+      appliedTheme: '' as string,
+      p2pSendAccumulator: 0,
+    };
 
     // Pooled Floating Origami Islands (14 pre-built composite groups)
     const islandInstances: PooledIslandInstance[] = [];
@@ -726,7 +810,15 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
     };
 
     const resetFlight = () => {
-      state.pos.set(...INITIAL_PLANE_POS);
+      // Offset guest glider slightly beside host so both partners spot each other immediately on launch
+      const spawnOffsetX = p2pRoleRef.current === 'guest' ? 10 : 0;
+      const spawnOffsetY = p2pRoleRef.current === 'guest' ? 1 : 0;
+      const spawnOffsetZ = p2pRoleRef.current === 'guest' ? 2 : 0;
+      state.pos.set(
+        INITIAL_PLANE_POS[0] + spawnOffsetX,
+        INITIAL_PLANE_POS[1] + spawnOffsetY,
+        INITIAL_PLANE_POS[2] + spawnOffsetZ
+      );
       state.yaw = 0;
       state.pitch = -0.02;
       state.roll = 0;
@@ -805,6 +897,33 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
     };
 
     resetFlightFnRef.current = resetFlight;
+    regroupFnRef.current = () => {
+      const remote = remotePeerRef.current;
+      if (!remote.connected || !remote.hasPose) return;
+      // Place local glider gracefully 16m behind and slightly above partner's wing
+      const behindX = Math.sin(remote.yaw) * 16 + Math.cos(remote.yaw) * 5;
+      const behindZ = Math.cos(remote.yaw) * 16 - Math.sin(remote.yaw) * 5;
+      state.pos.set(
+        remote.x + behindX,
+        THREE.MathUtils.clamp(remote.y + 2.2, PLAYABLE_MIN_ALTITUDE + 2, PLAYABLE_MAX_ALTITUDE - 4),
+        remote.z + behindZ
+      );
+      state.yaw = remote.yaw;
+      state.pitch = THREE.MathUtils.clamp(remote.pitch, -0.3, 0.3);
+      state.roll = 0;
+      state.airspeed = Math.max(24, remote.airspeed);
+      state.lastEventText = `Regrouped alongside ${remote.name}`;
+      state.eventTextTimer = 2.8;
+
+      _euler.set(state.pitch, state.yaw, state.roll, 'YXZ');
+      planeRig.group.position.copy(state.pos);
+      planeRig.group.rotation.copy(_euler);
+      planeRig.group.updateMatrixWorld(true);
+      _leftTipWorld.copy(planeRig.leftWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
+      _rightTipWorld.copy(planeRig.rightWingtipLocal).applyMatrix4(planeRig.group.matrixWorld);
+      leftTrail.resetTrail(_leftTipWorld);
+      rightTrail.resetTrail(_rightTipWorld);
+    };
     resetFlight();
 
     // 10. Keyboard Input Handling
@@ -812,6 +931,10 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
     let justPressedBoost = false;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
+        return;
+      }
       const code = e.code;
       if (
         code === 'KeyW' ||
@@ -1508,6 +1631,35 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
           const vSpeed =
             Math.sin(state.pitch) * state.airspeed + state.verticalLift + naturalSinkHud;
 
+          // Compute live partner radar/compass data if connected via WebRTC P2P
+          const remote = remotePeerRef.current;
+          let partnerHud: PartnerHudData | null = null;
+          if (remote.connected && remote.hasPose) {
+            _toPartner.set(
+              partnerVisual.pos.x - state.pos.x,
+              partnerVisual.pos.y - state.pos.y,
+              partnerVisual.pos.z - state.pos.z
+            );
+            const partnerDist = Math.round(_toPartner.length());
+            const worldAngleToPartner = Math.atan2(-_toPartner.x, -_toPartner.z);
+            const partnerBearing = Math.atan2(
+              Math.sin(worldAngleToPartner - state.yaw),
+              Math.cos(worldAngleToPartner - state.yaw)
+            );
+            partnerHud = {
+              name: remote.name,
+              x: partnerVisual.pos.x,
+              y: partnerVisual.pos.y,
+              z: partnerVisual.pos.z,
+              yaw: partnerVisual.yaw,
+              airspeed: Math.round(remote.airspeed),
+              altitude: Math.round(partnerVisual.pos.y),
+              score: remote.score,
+              distance: partnerDist,
+              bearingAngle: partnerBearing,
+            };
+          }
+
           onHudUpdateRef.current({
             score: state.score,
             combo: state.combo,
@@ -1549,10 +1701,155 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
               z: t.group.position.z,
               r: t.spec.radius,
             })),
+            partner: partnerHud,
           });
         }
       } else {
         audioEngine.updateWind(20, false, false);
+      }
+
+      // 12. Pure WebRTC P2P Partner Glider Sync (20Hz outbound + 60fps smooth remote rendering)
+      const remote = remotePeerRef.current;
+      if (remote.connected) {
+        partnerVisual.p2pSendAccumulator += dt;
+        if (partnerVisual.p2pSendAccumulator >= 0.05) {
+          partnerVisual.p2pSendAccumulator = 0;
+          onSendPeerStateRef.current({
+            x: state.pos.x,
+            y: state.pos.y,
+            z: state.pos.z,
+            pitch: state.pitch,
+            yaw: state.yaw,
+            roll: state.roll,
+            airspeed: state.airspeed,
+            score: state.score,
+            boostActive: state.boostTimer > 0,
+            theme: paperThemeRef.current,
+          });
+        }
+      }
+
+      if (remote.connected && remote.hasPose) {
+        // Apply partner cardstock color with distinct sky-cobalt wing trim
+        if (partnerVisual.appliedTheme !== remote.theme) {
+          partnerVisual.appliedTheme = remote.theme;
+          const baseHex =
+            remote.theme === 'coral'
+              ? '#FFEAE3'
+              : remote.theme === 'gold'
+              ? '#FFF5DC'
+              : '#EEF7FC';
+          partnerRig.setPaperTheme(baseHex, '#2E8BC0');
+        }
+
+        // Gentle dead-reckoning lead up to 140ms so 20Hz packets look seamless
+        const ageSec = Math.min(0.14, Math.max(0, (performance.now() - remote.lastUpdateMs) / 1000));
+        const targetX = remote.x - Math.sin(remote.yaw) * Math.cos(remote.pitch) * remote.airspeed * ageSec;
+        const targetY = remote.y + Math.sin(remote.pitch) * remote.airspeed * ageSec;
+        const targetZ = remote.z - Math.cos(remote.yaw) * Math.cos(remote.pitch) * remote.airspeed * ageSec;
+
+        if (!partnerVisual.initialized) {
+          partnerVisual.pos.set(targetX, targetY, targetZ);
+          partnerVisual.pitch = remote.pitch;
+          partnerVisual.yaw = remote.yaw;
+          partnerVisual.roll = remote.roll;
+          partnerVisual.initialized = true;
+          partnerRig.group.visible = true;
+          partnerLeftTrail.mesh.visible = true;
+          partnerRightTrail.mesh.visible = true;
+
+          _euler.set(partnerVisual.pitch, partnerVisual.yaw, partnerVisual.roll, 'YXZ');
+          partnerRig.group.position.copy(partnerVisual.pos);
+          partnerRig.group.rotation.copy(_euler);
+          partnerRig.group.updateMatrixWorld(true);
+          _partnerLeftTip.copy(partnerRig.leftWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
+          _partnerRightTip.copy(partnerRig.rightWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
+          partnerLeftTrail.resetTrail(_partnerLeftTip);
+          partnerRightTrail.resetTrail(_partnerRightTip);
+        } else {
+          const snapDistSq =
+            (targetX - partnerVisual.pos.x) ** 2 +
+            (targetY - partnerVisual.pos.y) ** 2 +
+            (targetZ - partnerVisual.pos.z) ** 2;
+          if (snapDistSq > 90 * 90) {
+            partnerVisual.pos.set(targetX, targetY, targetZ);
+          } else {
+            partnerVisual.pos.x = THREE.MathUtils.damp(partnerVisual.pos.x, targetX, 13.0, dt);
+            partnerVisual.pos.y = THREE.MathUtils.damp(partnerVisual.pos.y, targetY, 13.0, dt);
+            partnerVisual.pos.z = THREE.MathUtils.damp(partnerVisual.pos.z, targetZ, 13.0, dt);
+          }
+
+          partnerVisual.pitch = THREE.MathUtils.damp(partnerVisual.pitch, remote.pitch, 12.0, dt);
+          partnerVisual.roll = THREE.MathUtils.damp(partnerVisual.roll, remote.roll, 12.0, dt);
+          const yawDiff = Math.atan2(
+            Math.sin(remote.yaw - partnerVisual.yaw),
+            Math.cos(remote.yaw - partnerVisual.yaw)
+          );
+          partnerVisual.yaw += yawDiff * (1 - Math.exp(-12.0 * dt));
+        }
+
+        const partnerFlap = remote.boostActive
+          ? Math.sin(elapsed * 42) * 0.2
+          : Math.sin(elapsed * 8 + 1.4) * 0.016;
+        partnerRig.leftWingGroup.rotation.z = partnerFlap;
+        partnerRig.rightWingGroup.rotation.z = -partnerFlap;
+
+        _euler.set(partnerVisual.pitch, partnerVisual.yaw, partnerVisual.roll, 'YXZ');
+        _quat.setFromEuler(_euler);
+        partnerRig.group.position.copy(partnerVisual.pos);
+        partnerRig.group.quaternion.copy(_quat);
+        partnerRig.group.updateMatrixWorld(true);
+
+        // Animate partner overhead beacon diamond (scales up subtly at long range for easy spotting)
+        const distFromCam = camera.position.distanceTo(partnerVisual.pos);
+        const beaconScale = THREE.MathUtils.clamp(distFromCam / 48, 0.75, 4.0);
+        partnerBeacon.scale.setScalar(beaconScale);
+        partnerBeacon.position.y = 2.4 + Math.sin(elapsed * 4.2) * 0.35;
+        partnerBeacon.rotation.y = elapsed * 2.4;
+
+        _partnerRight.set(1, 0, 0).applyQuaternion(_quat);
+        _partnerLeftTip.copy(partnerRig.leftWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
+        _partnerRightTip.copy(partnerRig.rightWingtipLocal).applyMatrix4(partnerRig.group.matrixWorld);
+        const partnerTrailWidth = remote.boostActive ? 0.24 : 0.14;
+        partnerLeftTrail.updateTrail(_partnerLeftTip, _partnerRight, partnerTrailWidth);
+        partnerRightTrail.updateTrail(_partnerRightTip, _partnerRight, partnerTrailWidth);
+
+        // 60fps 3D-to-2D screen projection for the partner's floating sky callsign marker
+        const markerEl = partnerMarkerRef.current;
+        if (markerEl) {
+          if (currentPhase === 'playing') {
+            _partnerProject.set(
+              partnerVisual.pos.x,
+              partnerVisual.pos.y + 3.0,
+              partnerVisual.pos.z
+            );
+            _partnerProject.project(camera);
+            const inFront = _partnerProject.z >= -1 && _partnerProject.z <= 1;
+            const inBounds =
+              Math.abs(_partnerProject.x) <= 0.96 && Math.abs(_partnerProject.y) <= 0.92;
+            if (inFront && inBounds) {
+              const sx = (_partnerProject.x * 0.5 + 0.5) * window.innerWidth;
+              const sy = (-_partnerProject.y * 0.5 + 0.5) * window.innerHeight;
+              markerEl.style.opacity = '1';
+              markerEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+            } else {
+              markerEl.style.opacity = '0';
+            }
+          } else {
+            markerEl.style.opacity = '0';
+          }
+        }
+      } else {
+        if (partnerVisual.initialized) {
+          partnerVisual.initialized = false;
+          partnerRig.group.visible = false;
+          partnerLeftTrail.mesh.visible = false;
+          partnerRightTrail.mesh.visible = false;
+        }
+        const markerEl = partnerMarkerRef.current;
+        if (markerEl && markerEl.style.opacity !== '0') {
+          markerEl.style.opacity = '0';
+        }
       }
 
       renderer.render(scene, camera);
@@ -1578,7 +1875,7 @@ export const OrigamiCanvas: React.FC<OrigamiCanvasProps> = ({
       audioEngine.updateWind(0, false, false);
       renderer.dispose();
     };
-  }, [touchInputRef, throttleRef]);
+  }, [touchInputRef, throttleRef, remotePeerRef, partnerMarkerRef]);
 
   return (
     <div

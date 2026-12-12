@@ -18,11 +18,13 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Users,
   Volume2,
   VolumeX,
   Wind,
 } from 'lucide-react';
 import { audioEngine } from './game/audioEngine';
+import { MultiplayerModal } from './game/MultiplayerModal';
 import {
   CameraPreset,
   GameMode,
@@ -32,6 +34,13 @@ import {
   PaperThemeId,
   TouchControlInput,
 } from './game/OrigamiCanvas';
+import {
+  createInitialRemotePeerState,
+  LocalFlightPacket,
+  OrigamiP2PManager,
+  P2PSnapshot,
+  RemotePeerState,
+} from './game/p2pMultiplayer';
 import { TouchControlsOverlay } from './game/TouchControlsOverlay';
 import {
   ISLAND_SPECS,
@@ -42,6 +51,7 @@ import {
 } from './game/worldData';
 
 const HIGH_SCORE_STORAGE_KEY = 'origami_drift_high_score_v1';
+const CALLSIGN_STORAGE_KEY = 'origami_drift_callsign_v1';
 
 const INITIAL_TELEMETRY: HudTelemetry = {
   score: 0,
@@ -82,6 +92,7 @@ const INITIAL_TELEMETRY: HudTelemetry = {
     z: t.position[2],
     r: t.radius,
   })),
+  partner: null,
 };
 
 const CAMERA_ORDER: CameraPreset[] = ['chase', 'firstPerson', 'close', 'vista'];
@@ -126,6 +137,25 @@ export default function App() {
     }
   });
   const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
+  const [showMultiplayerModal, setShowMultiplayerModal] = useState<boolean>(false);
+  const [regroupSignal, setRegroupSignal] = useState<number>(0);
+  const [callsign, setCallsign] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(CALLSIGN_STORAGE_KEY);
+      if (saved && saved.trim()) return saved.trim().slice(0, 16);
+    } catch {
+      // Ignore storage errors
+    }
+    return `Pilot-${Math.floor(100 + Math.random() * 900)}`;
+  });
+  const [p2pSnapshot, setP2pSnapshot] = useState<P2PSnapshot>({
+    status: 'idle',
+    role: 'none',
+    localCode: '',
+    partnerName: '',
+    errorMessage: '',
+    iceCount: 0,
+  });
 
   const touchInputRef = useRef<TouchControlInput>({
     pitch: 0,
@@ -134,6 +164,14 @@ export default function App() {
     throttleRate: 0,
   });
   const throttleRef = useRef<number>(0.45);
+  const remotePeerRef = useRef<RemotePeerState>(createInitialRemotePeerState());
+  const partnerMarkerRef = useRef<HTMLDivElement | null>(null);
+  const p2pManagerRef = useRef<OrigamiP2PManager | null>(null);
+  const phaseStateRef = useRef<GamePhase>(phase);
+
+  useEffect(() => {
+    phaseStateRef.current = phase;
+  }, [phase]);
 
   const saveHighScoreIfNeeded = useCallback(
     (finalScore: number) => {
@@ -218,9 +256,84 @@ export default function App() {
     setTelemetry((prev) => ({ ...prev, throttle: nextPct }));
   }, []);
 
+  const handleLaunchMultiplayer = useCallback(() => {
+    audioEngine.init();
+    setShowMultiplayerModal(false);
+    if (phaseStateRef.current !== 'playing') {
+      setMode('zen');
+      setIsNewHighScore(false);
+      throttleRef.current = 0.45;
+      touchInputRef.current.throttleRate = 0;
+      setTelemetry(INITIAL_TELEMETRY);
+      setRunId((prev) => prev + 1);
+      setPhase('playing');
+    }
+  }, []);
+
+  // Initialize Pure WebRTC P2P Manager once on mount
+  useEffect(() => {
+    const manager = new OrigamiP2PManager(
+      remotePeerRef,
+      (snap) => setP2pSnapshot(snap),
+      () => {
+        // Auto-enter Multiplayer mode as soon as the direct WebRTC DataChannel opens
+        handleLaunchMultiplayer();
+      }
+    );
+    p2pManagerRef.current = manager;
+    return () => {
+      manager.disconnect();
+      p2pManagerRef.current = null;
+    };
+  }, [handleLaunchMultiplayer]);
+
+  // Keep local callsign & paper finish synced to P2P profile
+  useEffect(() => {
+    try {
+      localStorage.setItem(CALLSIGN_STORAGE_KEY, callsign);
+    } catch {
+      // Ignore storage errors
+    }
+    p2pManagerRef.current?.updateLocalProfile(callsign, paperTheme);
+  }, [callsign, paperTheme]);
+
+  const handleSendPeerState = useCallback((packet: LocalFlightPacket) => {
+    p2pManagerRef.current?.sendFlightState(packet);
+  }, []);
+
+  const handleCreateHostInvite = useCallback(async () => {
+    if (!p2pManagerRef.current) return;
+    await p2pManagerRef.current.createHostInvite(callsign, paperTheme);
+  }, [callsign, paperTheme]);
+
+  const handleAcceptInvite = useCallback(
+    async (hostCode: string) => {
+      if (!p2pManagerRef.current) return;
+      await p2pManagerRef.current.acceptInviteAndCreateReply(hostCode, callsign, paperTheme);
+    },
+    [callsign, paperTheme]
+  );
+
+  const handleCompleteHandshake = useCallback(async (replyCode: string) => {
+    if (!p2pManagerRef.current) return;
+    await p2pManagerRef.current.completeHostHandshake(replyCode);
+  }, []);
+
+  const handleDisconnectP2P = useCallback(() => {
+    p2pManagerRef.current?.disconnect();
+  }, []);
+
+  const handleRegroupWithPartner = useCallback(() => {
+    setRegroupSignal((prev) => prev + 1);
+  }, []);
+
   // Keyboard shortcuts: Enter/Space on Title Screen, M to toggle Mini-Map during flight
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showMultiplayerModal) return;
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
+
       if (phase === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
         e.preventDefault();
         handleStartFlight();
@@ -230,7 +343,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, handleStartFlight]);
+  }, [phase, showMultiplayerModal, handleStartFlight]);
 
   const formatTimer = (sec: number) => {
     const clamped = Math.max(0, Math.ceil(sec));
@@ -263,11 +376,18 @@ export default function App() {
   const paddedHeading = String(telemetry.headingDeg).padStart(3, '0');
   const boostReady = telemetry.boostCooldown <= 0.01;
 
-  // Relative bearing in degrees (-75..+75 clamped) for the Next-Ring marker on the compass tape
+  // Relative bearing in degrees (-75..+75 clamped) for the Next-Ring & Partner markers on the compass tape
   const nextRingRelDeg = Math.max(
     -75,
     Math.min(75, Math.round((-telemetry.nextRingAngle * 180) / Math.PI))
   );
+  const partnerRelDeg = telemetry.partner
+    ? Math.max(
+        -75,
+        Math.min(75, Math.round((-telemetry.partner.bearingAngle * 180) / Math.PI))
+      )
+    : 0;
+  const isP2PConnected = p2pSnapshot.status === 'connected';
 
   // Scale factor for the 215m-radius radar mini-map into SVG [-84..+84] coordinates
   const radarScale = 84 / 215;
@@ -282,12 +402,52 @@ export default function App() {
         paperTheme={paperTheme}
         invertPitch={invertPitch}
         runId={runId}
+        regroupSignal={regroupSignal}
+        p2pRole={p2pSnapshot.role}
         touchInputRef={touchInputRef}
         throttleRef={throttleRef}
+        remotePeerRef={remotePeerRef}
+        partnerMarkerRef={partnerMarkerRef}
+        onSendPeerState={handleSendPeerState}
         onHudUpdate={handleHudUpdate}
         onPhaseChange={handlePhaseChange}
         onToggleDock={handleToggleDock}
         onCycleCamera={handleCycleCamera}
+      />
+
+      {/* 60fps 3D-Projected Partner Callsign Tag (Updated directly via ref for zero re-renders) */}
+      <div
+        ref={partnerMarkerRef}
+        style={{ opacity: 0, willChange: 'transform, opacity' }}
+        className="fixed top-0 left-0 z-10 pointer-events-none transition-opacity duration-100"
+      >
+        {telemetry.partner && (
+          <div className="paper-surface rounded-lg px-2 py-0.5 flex items-center gap-1.5 shadow-sm border border-[#2E8BC0]/55">
+            <span className="w-2 h-2 rotate-45 bg-[#2E8BC0] shrink-0" />
+            <span className="text-[11px] font-bold text-[#1E4F70] whitespace-nowrap">
+              {telemetry.partner.name}
+            </span>
+            <span className="text-[10px] font-mono-num font-semibold text-[#5c493a] whitespace-nowrap">
+              {telemetry.partner.distance}m
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Pure WebRTC Peer-to-Peer Pairing Modal */}
+      <MultiplayerModal
+        open={showMultiplayerModal}
+        snapshot={p2pSnapshot}
+        callsign={callsign}
+        onCallsignChange={setCallsign}
+        onCreateHostInvite={handleCreateHostInvite}
+        onAcceptInvite={handleAcceptInvite}
+        onCompleteHandshake={handleCompleteHandshake}
+        onDisconnect={handleDisconnectP2P}
+        onClose={() => setShowMultiplayerModal(false)}
+        onLaunchMultiplayer={handleLaunchMultiplayer}
+        onRegroup={handleRegroupWithPartner}
+        isPlaying={phase === 'playing'}
       />
 
       {/* Responsive On-Screen Translucent Flight Stick & Boost Pod */}
@@ -319,19 +479,34 @@ export default function App() {
                 </span>
               </div>
 
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                className="paper-surface rounded-xl px-3.5 py-2 sm:py-2.5 flex items-center gap-2 text-xs font-semibold text-[#2c221e] hover:bg-white/80 transition-colors cursor-pointer shrink-0"
-                aria-label={isMuted ? 'Unmute Audio' : 'Mute Audio'}
-              >
-                {isMuted ? (
-                  <VolumeX className="w-4 h-4 text-[#FF6B4A]" />
-                ) : (
-                  <Volume2 className="w-4 h-4 text-[#5c493a]" />
-                )}
-                <span>{isMuted ? 'Sound Off' : 'Sound On'}</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowMultiplayerModal(true)}
+                  className="paper-surface rounded-xl px-3.5 py-2 sm:py-2.5 flex items-center gap-2 text-xs font-semibold text-[#2c221e] hover:bg-white/80 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  <Users className="w-4 h-4 text-[#2E8BC0]" />
+                  <span>
+                    {isP2PConnected
+                      ? `Co-op · ${p2pSnapshot.partnerName || 'Live'}`
+                      : 'Multiplayer P2P'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  className="paper-surface rounded-xl px-3.5 py-2 sm:py-2.5 flex items-center gap-2 text-xs font-semibold text-[#2c221e] hover:bg-white/80 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                  aria-label={isMuted ? 'Unmute Audio' : 'Mute Audio'}
+                >
+                  {isMuted ? (
+                    <VolumeX className="w-4 h-4 text-[#FF6B4A]" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-[#5c493a]" />
+                  )}
+                  <span>{isMuted ? 'Sound Off' : 'Sound On'}</span>
+                </button>
+              </div>
             </div>
 
             {/* Center-Left Translucent Paper Cardstock Title Panel */}
@@ -457,23 +632,32 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Primary CTA & Pitch Invert Preference */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                {/* Primary CTA, Multiplayer P2P & Pitch Invert Preference */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                   <button
                     type="button"
                     onClick={handleStartFlight}
-                    className="flex-1 min-h-[48px] py-3.5 px-6 rounded-xl bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] hover:from-[#FF6B4A] hover:to-[#DC4E2E] active:scale-[0.99] text-white font-semibold text-sm tracking-tight shadow-md flex items-center justify-center gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+                    className="flex-1 min-h-[48px] py-3.5 px-5 rounded-xl bg-gradient-to-b from-[#FF785A] to-[#EB5A3A] hover:from-[#FF6B4A] hover:to-[#DC4E2E] active:scale-[0.99] text-white font-semibold text-sm tracking-tight shadow-md flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <Play className="w-4 h-4 fill-current" />
-                    <span>Start Flight</span>
+                    <span>{isP2PConnected ? 'Fly Together' : 'Start Flight'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowMultiplayerModal(true)}
+                    className="min-h-[46px] py-3 px-4 rounded-xl bg-[#2E8BC0] hover:bg-[#2474A3] text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>{isP2PConnected ? 'Co-op Paired' : 'Multiplayer P2P'}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setInvertPitch((prev) => !prev)}
-                    className="min-h-[44px] py-3 px-4 rounded-xl paper-control-btn text-[#2c221e] font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
+                    className="min-h-[44px] py-3 px-3.5 rounded-xl paper-control-btn text-[#2c221e] font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    {invertPitch ? 'W: Climb / S: Dive' : 'W: Dive / S: Climb'}
+                    {invertPitch ? 'W: Climb' : 'W: Dive'}
                   </button>
                 </div>
               </div>
@@ -598,10 +782,23 @@ export default function App() {
                     <span className="font-mono-num text-[#5c493a]">{paddedHeading}°</span>
                   </div>
                   <div className="flex items-center gap-1.5 text-[#5c493a]">
-                    <span>Next Ring</span>
-                    <span className="font-mono-num font-bold text-[#2c221e]">
-                      {telemetry.nextRingDistance}m
-                    </span>
+                    {telemetry.partner ? (
+                      <>
+                        <span className="text-[#2E8BC0] font-semibold">
+                          {telemetry.partner.name}
+                        </span>
+                        <span className="font-mono-num font-bold text-[#1E4F70]">
+                          {telemetry.partner.distance}m
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Next Ring</span>
+                        <span className="font-mono-num font-bold text-[#2c221e]">
+                          {telemetry.nextRingDistance}m
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -643,10 +840,57 @@ export default function App() {
                     title="Target Ring Bearing"
                   />
 
+                  {/* Live Partner Bearing Marker on Compass Tape (Pure WebRTC P2P) */}
+                  {telemetry.partner && (
+                    <div
+                      style={{
+                        transform: `translateX(${partnerRelDeg * 1.38}px)`,
+                      }}
+                      className="absolute bottom-0.5 w-2.5 h-2.5 rounded-full bg-[#2E8BC0] border border-[#FAF6F0] shadow-2xs transition-transform duration-75"
+                      title={`Partner: ${telemetry.partner.name} (${telemetry.partner.distance}m)`}
+                    />
+                  )}
+
                   {/* Center Lubber Line */}
                   <div className="absolute inset-y-0 w-0.5 bg-[#2c221e]/70" />
                 </div>
               </div>
+
+              {/* Live Partner Co-op Telemetry Strip (Only when directly connected over WebRTC) */}
+              {isP2PConnected && (
+                <div className="paper-surface rounded-xl px-3 py-1.5 flex items-center gap-2.5 text-xs pointer-events-auto">
+                  <span className="w-2 h-2 rounded-full bg-[#3D7A5A] shrink-0" />
+                  <span className="font-bold text-[#1E4F70] whitespace-nowrap">
+                    {telemetry.partner?.name || p2pSnapshot.partnerName || 'Partner'}
+                  </span>
+                  {telemetry.partner ? (
+                    <>
+                      <span aria-hidden="true" className="text-[#bba58e]">
+                        ·
+                      </span>
+                      <span className="font-mono-num text-[#2c221e] whitespace-nowrap">
+                        {telemetry.partner.distance}m away
+                      </span>
+                      <span aria-hidden="true" className="text-[#bba58e]">
+                        ·
+                      </span>
+                      <span className="font-mono-num text-[#5c493a] whitespace-nowrap">
+                        Alt {telemetry.partner.altitude}m
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRegroupWithPartner}
+                        className="ml-1 px-2 py-0.5 rounded-md paper-control-btn text-[11px] font-semibold text-[#1E4F70] hover:text-[#2c221e] cursor-pointer whitespace-nowrap"
+                        title="Warp gracefully alongside your partner"
+                      >
+                        Regroup
+                      </button>
+                    </>
+                  ) : (
+                    <span className="text-[#5c493a]">Syncing position...</span>
+                  )}
+                </div>
+              )}
 
               {telemetry.lastEventText && (
                 <div className="paper-surface rounded-xl px-3.5 py-1 text-xs font-semibold text-[#2c221e]">
@@ -829,6 +1073,48 @@ export default function App() {
                           );
                         })}
 
+                        {/* Connected Multiplayer Partner Glider Blip on Sky Radar */}
+                        {telemetry.partner &&
+                          (() => {
+                            const dx = (telemetry.partner.x - telemetry.planeX) * radarScale;
+                            const dz = (telemetry.partner.z - telemetry.planeZ) * radarScale;
+                            const distSq = dx * dx + dz * dz;
+                            const outOfRange = distSq > 80 * 80;
+                            let px = dx;
+                            let pz = dz;
+                            if (outOfRange) {
+                              const d = Math.sqrt(distSq) || 1;
+                              px = (dx / d) * 78;
+                              pz = (dz / d) * 78;
+                            }
+                            const partnerHeadingDeg = (-telemetry.partner.yaw * 180) / Math.PI;
+                            const edgeBearingDeg = (Math.atan2(dx, -dz) * 180) / Math.PI;
+
+                            return (
+                              <g
+                                transform={`translate(${px}, ${pz}) rotate(${
+                                  outOfRange ? edgeBearingDeg : partnerHeadingDeg
+                                })`}
+                              >
+                                <circle
+                                  cx="0"
+                                  cy="0"
+                                  r={outOfRange ? 8.5 : 9.5}
+                                  fill="rgba(46, 139, 192, 0.22)"
+                                  stroke="#2E8BC0"
+                                  strokeWidth="1.2"
+                                />
+                                <polygon
+                                  points="0,-7.5 5.5,6 0,2.5 -5.5,6"
+                                  fill="#2E8BC0"
+                                  stroke="#FAF6F0"
+                                  strokeWidth="1.6"
+                                  strokeLinejoin="round"
+                                />
+                              </g>
+                            );
+                          })()}
+
                         {/* Rotating N / E / S / W Compass Perimeter Letters */}
                         <text
                           x="0"
@@ -890,6 +1176,23 @@ export default function App() {
                     </span>
                     <span>{cardinalDir}</span>
                   </div>
+
+                  {/* Partner Distance & Quick Regroup on Radar Card */}
+                  {telemetry.partner && (
+                    <div className="w-full flex items-center justify-between gap-1 px-1 pt-1 mt-1 border-t border-[#cbb69e]/45 text-[10px]">
+                      <span className="font-mono-num font-bold text-[#1E4F70] truncate max-w-[72px]">
+                        {telemetry.partner.distance}m
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRegroupWithPartner}
+                        className="font-semibold text-[#2E8BC0] hover:text-[#1E4F70] cursor-pointer whitespace-nowrap"
+                        title="Fly alongside your partner"
+                      >
+                        Regroup
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <button
@@ -1158,6 +1461,25 @@ export default function App() {
 
                   <button
                     type="button"
+                    onClick={(e) => {
+                      setShowMultiplayerModal(true);
+                      e.currentTarget.blur();
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                      isP2PConnected
+                        ? 'bg-[#2E8BC0] text-white shadow-xs'
+                        : 'paper-control-btn text-[#2c221e]'
+                    }`}
+                    title="Pure WebRTC P2P Multiplayer"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">
+                      {isP2PConnected ? 'Co-op' : 'P2P'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleToggleMute}
                     className="p-1.5 rounded-xl paper-control-btn text-[#2c221e] transition-colors cursor-pointer"
                     title={isMuted ? 'Unmute Audio' : 'Mute Audio'}
@@ -1221,6 +1543,17 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5 mb-6">
+              <button
+                type="button"
+                onClick={() => setShowMultiplayerModal(true)}
+                className="w-full py-2.5 px-4 rounded-xl paper-control-btn text-xs font-semibold text-[#2c221e] flex items-center justify-between cursor-pointer"
+              >
+                <span>Multiplayer P2P (WebRTC)</span>
+                <span className="font-mono-num text-[#2E8BC0]">
+                  {isP2PConnected ? `Connected · ${p2pSnapshot.partnerName}` : 'Pair via Flight ID'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setInvertPitch((prev) => !prev)}
